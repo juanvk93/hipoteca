@@ -10,8 +10,8 @@
  * Tabla de tipos por comunidad autónoma.
  *  itpSegunda    → ITP para vivienda de 2ª mano que NO es habitual.
  *  itpHabitual   → ITP para vivienda habitual de 2ª mano (tipo reducido).
- *  ajdSegunda    → AJD para vivienda no habitual.
- *  ajdHabitual   → AJD para vivienda habitual.
+ *  ajdSegunda    → AJD (solo obra nueva) para vivienda no habitual.
+ *  ajdHabitual   → AJD (solo obra nueva) para vivienda habitual.
  *  igic          → (solo Canarias) IGIC en lugar de IVA para obra nueva.
  */
 export const CCAA = [
@@ -19,7 +19,7 @@ export const CCAA = [
   { id: 2, nombre: 'Aragón', itpSegunda: 8.0, itpHabitual: 8.0, ajdSegunda: 1.5, ajdHabitual: 1.5 },
   { id: 3, nombre: 'Asturias', itpSegunda: 8.0, itpHabitual: 8.0, ajdSegunda: 1.2, ajdHabitual: 1.2 },
   { id: 4, nombre: 'Baleares', itpSegunda: 8.0, itpHabitual: 4.0, ajdSegunda: 1.5, ajdHabitual: 1.2 },
-  { id: 5, nombre: 'Canarias', itpSegunda: 6.5, itpHabitual: 5.0, ajdSegunda: 1.0, ajdHabitual: 0.4, igic: 6.5 },
+  { id: 5, nombre: 'Canarias', itpSegunda: 6.5, itpHabitual: 5.0, ajdSegunda: 1.0, ajdHabitual: 0.4, igic: 7.0 },
   { id: 6, nombre: 'Cantabria', itpSegunda: 10.0, itpHabitual: 8.0, ajdSegunda: 2.0, ajdHabitual: 1.5 },
   { id: 7, nombre: 'Castilla y León', itpSegunda: 8.0, itpHabitual: 8.0, ajdSegunda: 1.5, ajdHabitual: 1.5 },
   { id: 8, nombre: 'Castilla-La Mancha', itpSegunda: 9.0, itpHabitual: 6.0, ajdSegunda: 1.5, ajdHabitual: 0.75 },
@@ -91,8 +91,12 @@ export function calcularImpuestos({
     valorITP = (itpPct * v) / 100;
   }
 
-  // AJD (Actos Jurídicos Documentados) — aplicado como en la app original.
-  const ajdPct = viviendaHabitual ? ccaa.ajdHabitual : ccaa.ajdSegunda;
+  // AJD (Actos Jurídicos Documentados) de la escritura de compraventa: solo en
+  // obra nueva (la que tributa por IVA). La compraventa de segunda mano tributa
+  // por ITP, incompatible con la cuota gradual de AJD (TRLITPAJD, art. 31.2).
+  // El AJD de la escritura del préstamo hipotecario lo paga el banco desde
+  // noviembre de 2018, así que no se incluye.
+  const ajdPct = obraNueva ? (viviendaHabitual ? ccaa.ajdHabitual : ccaa.ajdSegunda) : 0;
   const valorAJD = (ajdPct * v) / 100;
 
   // Gastos fijos.

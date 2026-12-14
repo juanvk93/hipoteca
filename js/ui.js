@@ -1,336 +1,384 @@
 // ============================================================================
-//  ui.js · Formateadores y renderizado de resultados (devuelve HTML)
+//  ui.js · Renderizado (devuelve strings HTML; no toca el DOM)
 // ============================================================================
 
-import { graficoCapitalPendiente } from './graficos.js';
+import {
+  graficoCapitalPendiente, graficoComposicion, graficoEvolucionCuota, graficoSensibilidad,
+  graficoAhorroAcumulado, graficoAmortizarInvertir,
+} from './graficos.js';
+import {
+  euro, euro0, euroSigno, pct, num, num1, esc, nombreTipo, mesLargo, mesMedio, duracion,
+} from './formato.js';
+import { sumarMeses } from './calculos.js';
+import { ESCALA_AHORRO } from './finanzas.js';
 
-const fmtEuro = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2 });
-const fmtEuro0 = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
-const fmtNum = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
+// Reexporta los formateadores para quien los importaba de ui.js.
+export { euro, euro0, pct, num, esc, nombreTipo } from './formato.js';
 
-export const euro = (n) => fmtEuro.format(Number.isFinite(n) ? n : 0);
-export const euro0 = (n) => fmtEuro0.format(Number.isFinite(n) ? n : 0);
-export const pct = (n, d = 2) => `${(Number.isFinite(n) ? n : 0).toFixed(d).replace('.', ',')} %`;
-export const num = (n) => fmtNum.format(Number.isFinite(n) ? n : 0);
+// ----------------------------------------------------------------------------
+//  Iconos (trazo, 24×24, heredan currentColor)
+// ----------------------------------------------------------------------------
+const svg = (d, w = 20) => `<svg viewBox="0 0 24 24" width="${w}" height="${w}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+export const ICONOS = {
+  casa: svg('<path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/>'),
+  euro: svg('<path d="M17 6.5A6.5 6.5 0 1 0 17 17.5"/><path d="M4 10h9M4 14h9"/>'),
+  cambio: svg('<path d="M4 7h13l-3-3"/><path d="M20 17H7l3 3"/>'),
+  balanza: svg('<path d="M12 4v16M7 20h10"/><path d="M5 8h14"/><path d="M5 8l-3 6a3 3 0 0 0 6 0L5 8zM19 8l-3 6a3 3 0 0 0 6 0l-3-6z"/>'),
+  calendario: svg('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
+  etiqueta: svg('<path d="M20 12l-8 8-9-9V3h8z"/><circle cx="7.5" cy="7.5" r="1.5"/>'),
+  tendencia: svg('<path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/>'),
+  regalo: svg('<rect x="3" y="8" width="18" height="13" rx="1"/><path d="M12 8v13M3 12h18"/><path d="M12 8S10 3 7.5 4.5 9 8 12 8zM12 8s2-5 4.5-3.5S15 8 12 8z"/>'),
+  flecha: svg('<path d="M5 12h14M13 6l6 6-6 6"/>'),
+  documento: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>', 18),
+  copiar: svg('<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>', 16),
+  papelera: svg('<path d="M4 7h16M10 11v6M14 11v6M5 7l1 13a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-13M9 7V4h6v3"/>', 16),
+  lapiz: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>', 16),
+  descarga: svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/>', 16),
+  pregunta: svg('<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5v.01"/>'),
+  porcentaje: svg('<path d="M19 5L5 19"/><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="17" r="2.5"/>'),
+};
 
-/** Escapa texto para insertarlo de forma segura en HTML. */
-export function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, (c) => (
-    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-  ));
+// ----------------------------------------------------------------------------
+//  Utilidades de render
+// ----------------------------------------------------------------------------
+
+/** Fila clave-valor. */
+const kv = (k, v, cls = '') => `<div class="kv ${cls}"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+
+/** Tarjeta con título y contenido. */
+const tarjeta = (titulo, cuerpo, { cls = '', sub = '', id = '' } = {}) => `
+  <section class="card ${cls}"${id ? ` id="${id}"` : ''}>
+    ${titulo ? `<h3 class="card-tit">${titulo}</h3>` : ''}
+    ${sub ? `<p class="card-sub">${sub}</p>` : ''}
+    ${cuerpo}
+  </section>`;
+
+/** Métrica (KPI). */
+const metrica = (etq, val, extra = '', cls = '') => `
+  <div class="metrica"><span class="m-etq">${etq}</span><span class="m-val ${cls}">${val}</span>${extra ? `<span class="m-extra">${extra}</span>` : ''}</div>`;
+
+/** Etiquetas de fecha de un cálculo (con o sin fecha de firma). */
+export function etiquetador(fechaFirma) {
+  return {
+    mes: (m) => (fechaFirma ? mesMedio(sumarMeses(fechaFirma, m)) : `Mes ${m}`),
+    // Punto i del gráfico de capital: 0 = firma; i = final del año i.
+    punto: (anual) => (i) => {
+      if (i === 0) return fechaFirma ? `Firma · ${mesMedio(fechaFirma)}` : 'Inicio';
+      const a = anual[i - 1];
+      return a ? (fechaFirma ? `Final de ${a.ano}` : `Año ${a.ano}`) : '';
+    },
+    ano: (anual) => (i) => (fechaFirma ? String(anual[i].ano) : `Año ${anual[i].ano}`),
+    // Versiones cortas para los ejes X.
+    ejeMes: (m) => (fechaFirma ? sumarMeses(fechaFirma, m).slice(0, 4) : `Año ${Math.floor((m - 1) / 12) + 1}`),
+    ejePunto: (anual) => (i) => {
+      if (i === 0) return fechaFirma ? fechaFirma.slice(0, 4) : 'Inicio';
+      const a = anual[i - 1];
+      return a ? (fechaFirma ? String(a.ano) : `Año ${a.ano}`) : '';
+    },
+  };
 }
-
-const NOMBRE_TIPO = { fija: 'Fija', variable: 'Variable', mixta: 'Mixta' };
-export const nombreTipo = (t) => NOMBRE_TIPO[t] || t;
 
 /** Describe qué costes incluye la TAE calculada. */
 function taeIncluye(res) {
   const c = res.comisionApertura > 0;
   const g = res.gastosVinculados > 0;
-  if (c && g) return 'incl. comisión y productos';
-  if (g) return 'incluye productos';
-  if (c) return 'incluye comisión';
+  if (c && g) return 'con comisión y productos';
+  if (g) return 'con productos vinculados';
+  if (c) return 'con comisión de apertura';
   return 'sin comisiones';
 }
 
 /**
  * Título y detalle de un tramo para mostrarlo en los resultados.
- * @param {string} tipo  Tipo de hipoteca ('fija'|'variable'|'mixta').
- * @param {object} t     Tramo { nombre, tinAnual, anos, meses }.
+ * @param {string} tipo  'fija'|'variable'|'mixta'.
+ * @param {object} t     Tramo { nombre, tinAnual, anos, meses, anoVariable, euribor }.
  */
 export function etiquetaTramo(tipo, t) {
   if (t.nombre === 'inicial') {
     return { tit: `Primeros ${t.meses} meses`, det: `tipo de entrada · TIN ${pct(t.tinAnual)}` };
   }
+  // Tramos anuales del Euríbor año a año (salvo una trayectoria de un solo valor).
+  if (t.anoVariable && !(t.anoVariable === 1 && t.meses > 12)) {
+    const tit = t.meses > 12 ? `Desde el año ${t.anoVariable}` : `Año ${t.anoVariable} variable`;
+    return { tit, det: `Euríbor ${pct(t.euribor)} · TIN ${pct(t.tinAnual)}` };
+  }
   if (tipo === 'mixta') {
     return t.nombre === 'fijo'
       ? { tit: 'Tramo fijo', det: `${num(t.anos)} años · TIN ${pct(t.tinAnual)}` }
-      : { tit: 'Tramo variable', det: `${num(t.anos)} años · ${pct(t.tinAnual)} (dif.+Euríbor)` };
+      : { tit: 'Tramo variable', det: `${num(t.anos)} años · ${pct(t.tinAnual)} (dif. + Euríbor)` };
   }
-  // Fija o variable con tramo inicial: este es el "resto del plazo".
   return t.nombre === 'variable'
     ? { tit: 'Resto del plazo', det: `${num(t.anos)} años · ${pct(t.tinAnual)} (variable)` }
     : { tit: 'Resto del plazo', det: `${num(t.anos)} años · TIN ${pct(t.tinAnual)}` };
 }
 
-/** Toast efímero. */
-let toastTimer = null;
-export function toast(mensaje) {
-  const el = document.getElementById('toast');
-  if (!el) return;
-  el.textContent = mensaje;
-  el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
-}
-
 // ----------------------------------------------------------------------------
-//  Render del bloque de resultados
+//  Resultados de una hipoteca
 // ----------------------------------------------------------------------------
 
 /**
- * Construye el HTML completo de los resultados de una hipoteca.
- * @param {object} datos  { res, imp, escenarios, cfg }
- * @param {object} opts   { conGuardar: boolean }
- * @returns {string} HTML
+ * HTML completo de los resultados.
+ * @param {object} d  { cfg, res, imp, escenarios, bonificacion, amortizacion,
+ *                      costeProductos, enCurso: { situacion, revision } | null }
+ * @param {object} opts  { editando: boolean }
  */
-export function renderResultados({ res, imp, escenarios, bonificacion, amortizacion, costeProductos }, opts = {}) {
+export function renderResultados(d, opts = {}) {
+  const { cfg, res, imp, escenarios, bonificacion, amortizacion, costeProductos, enCurso } = d;
+  const fechaFirma = cfg.fechaFirma || null;
+  const et = etiquetador(fechaFirma);
   const partes = [];
 
-  // --- Cuota(s) principal(es) ---
-  if (res.tramos.length > 1) {
-    // Varios tramos (mixta, o fija/variable con tramo inicial promocional).
-    const filas = res.tramos.map((t) => {
-      const { tit, det } = etiquetaTramo(res.tipo, t);
-      return `
-        <div class="tramo">
-          <div class="t-tit">${tit} <small>· ${det}</small></div>
-          <div class="t-cuota">${euro(t.cuota)}<span style="font-size:1rem;color:var(--texto-2)">/mes</span></div>
-        </div>`;
-    }).join('');
-    partes.push(`
-      <div class="card">
-        <h3>Cuota mensual por tramo</h3>
-        ${filas}
-      </div>`);
-  } else {
-    const tramo = res.tramos[0];
-    partes.push(`
-      <div class="card card-cuota">
-        <div class="etq">Cuota mensual</div>
-        <div class="valor">${euro(res.cuotaPrimera)}<span>/mes</span></div>
-        <div class="sub">${num(res.anosTotal)} años · ${res.mesesTotal} cuotas · TIN ${pct(tramo.tinAnual)}</div>
-      </div>`);
-  }
+  partes.push(renderHero(res));
+  if (enCurso) partes.push(renderEnCurso(enCurso, res, fechaFirma));
 
-  // --- Métricas clave ---
   partes.push(`
     <div class="metricas">
-      <div class="metrica">
-        <span class="m-etq">Total intereses</span>
-        <span class="m-val neg">${euro0(res.totalIntereses)}</span>
-        <span class="m-extra">+${pct(res.porcentajeIntereses)} sobre el capital</span>
-      </div>
-      <div class="metrica">
-        <span class="m-etq">Total a pagar</span>
-        <span class="m-val">${euro0(res.importeTotal)}</span>
-        <span class="m-extra">capital + intereses</span>
-      </div>
-      <div class="metrica">
-        <span class="m-etq">TAE estimada</span>
-        <span class="m-val">${pct(res.tae)}</span>
-        <span class="m-extra">${taeIncluye(res)}</span>
-      </div>
-      <div class="metrica">
-        <span class="m-etq">Coste total</span>
-        <span class="m-val">${euro0(res.importeFinal)}</span>
-        <span class="m-extra">+ comisión y vinculados</span>
-      </div>
+      ${metrica('Total intereses', euro0(res.totalIntereses), `${pct(res.porcentajeIntereses, 1)} sobre el capital`, 'neg')}
+      ${metrica('Total a pagar', euro0(res.importeTotal), 'capital + intereses')}
+      ${metrica('TAE estimada', pct(res.tae), taeIncluye(res))}
+      ${metrica('Coste total', euro0(res.importeFinal), 'con comisión y vinculados')}
     </div>`);
 
-  // --- Desglose económico ---
+  // Cuadro vigente (el de la simulación si hay aportaciones extra).
+  const filas = amortizacion ? amortizacion.filas : res.filasAmortizacion;
+  const anual = d.anual;
+  partes.push(tarjeta('Qué pagas cada año', graficoComposicion(anual, et.ano(anual)), {
+    cls: 'card-grafico',
+    sub: 'Al principio casi toda la cuota son intereses; con los años, la mayor parte amortiza capital.',
+  }));
+
+  const cuotaCambia = res.tramos.length > 1 || !!amortizacion;
+  if (cuotaCambia) {
+    partes.push(tarjeta('Evolución de la cuota', graficoEvolucionCuota(filas, et.mes, et.ejeMes), { cls: 'card-grafico' }));
+  }
+
+  partes.push(tarjeta('Desglose del préstamo', `
+    ${kv('Capital solicitado', euro(res.capital))}
+    ${kv('Intereses totales', euro(res.totalIntereses))}
+    ${kv('Capital + intereses', euro(res.importeTotal))}
+    ${res.comisionApertura > 0 ? kv('Comisión de apertura', euro(res.comisionApertura)) : ''}
+    ${res.gastosVinculados > 0 ? kv(`Gastos vinculados <small>(${num(res.anosTotal)} años)</small>`, euro(res.gastosVinculados)) : ''}
+    ${kv('Coste total a reembolsar', euro(res.importeFinal), 'total')}`));
+
+  if (costeProductos) partes.push(renderCosteProductos(costeProductos));
+  if (bonificacion) partes.push(renderBonificacion(bonificacion));
+  if (amortizacion) partes.push(renderAmortizacionAnticipada(amortizacion));
+  if (escenarios && escenarios.length) partes.push(renderEscenarios(escenarios, res.tipo, cfg));
+  if (imp) partes.push(renderImpuestos(imp, res));
+
+  const situacion = enCurso?.situacion;
+  const hoyIdx = situacion && !situacion.sinEmpezar && !situacion.terminada ? indiceHoy(anual, situacion.pagadas) : null;
+  partes.push(tarjeta('Evolución del capital pendiente', graficoCapitalPendiente({
+    anual,
+    anualBase: amortizacion ? d.anualBase : null,
+    capital: res.capital,
+    etiqueta: et.punto(anual.length >= (d.anualBase?.length || 0) ? anual : d.anualBase),
+    etiquetaEje: et.ejePunto(anual.length >= (d.anualBase?.length || 0) ? anual : d.anualBase),
+    hoy: hoyIdx,
+  }), { cls: 'card-grafico' }));
+
+  partes.push(renderCuadro(filas, anual, et, !!amortizacion, situacion));
+
   partes.push(`
-    <div class="card">
-      <h3>Desglose del préstamo</h3>
-      <div class="kv"><span class="k">Capital solicitado</span><span class="v">${euro(res.capital)}</span></div>
-      <div class="kv"><span class="k">Intereses totales</span><span class="v">${euro(res.totalIntereses)}</span></div>
-      <div class="kv"><span class="k">Importe total (capital + intereses)</span><span class="v">${euro(res.importeTotal)}</span></div>
-      ${res.comisionApertura > 0 ? `<div class="kv"><span class="k">Comisión de apertura</span><span class="v">${euro(res.comisionApertura)}</span></div>` : ''}
-      ${res.gastosVinculados > 0 ? `<div class="kv"><span class="k">Gastos vinculados <small>(${num(res.anosTotal)} años)</small></span><span class="v">${euro(res.gastosVinculados)}</span></div>` : ''}
-      <div class="kv total"><span class="k">Coste total a reembolsar</span><span class="v">${euro(res.importeFinal)}</span></div>
-    </div>`);
-
-  // --- Coste de productos deducido del TAE del banco ---
-  if (costeProductos) {
-    partes.push(renderCosteProductos(costeProductos));
-  }
-
-  // --- ¿Compensa la bonificación? ---
-  if (bonificacion) {
-    partes.push(renderBonificacion(bonificacion));
-  }
-
-  // --- Amortización anticipada ---
-  if (amortizacion) {
-    partes.push(renderAmortizacionAnticipada(amortizacion));
-  }
-
-  // --- Escenarios de Euríbor (variable / mixta) ---
-  if (escenarios && escenarios.length) {
-    partes.push(renderEscenarios(escenarios, res.tipo));
-  }
-
-  // --- Impuestos y gastos de compra ---
-  if (imp) {
-    partes.push(renderImpuestos(imp, res));
-  }
-
-  // --- Cuadro de amortización (de la simulación si hay aportaciones extra) ---
-  const fuente = amortizacion
-    ? { filas: amortizacion.filas, resumenAnual: amortizacion.resumenAnual }
-    : { filas: res.filasAmortizacion, resumenAnual: res.resumenAnual };
-
-  // --- Gráfico de evolución del capital pendiente ---
-  partes.push(`
-    <div class="card card-grafico">
-      <h3>Evolución del capital pendiente</h3>
-      ${graficoCapitalPendiente(fuente.resumenAnual, res.capital)}
-    </div>`);
-
-  partes.push(renderAmortizacion(fuente, !!amortizacion));
-
-  // --- Acciones ---
-  if (opts.conGuardar) {
-    partes.push(`
-      <div class="btn-fila">
-        <button type="button" class="btn-secundario" id="btnNuevoCalculo">Nuevo</button>
-        <button type="button" class="btn-principal" id="btnGuardar" style="margin:0">Guardar hipoteca</button>
-      </div>`);
-  }
+    <div class="acciones-resultado">
+      <button type="button" class="btn-secundario" id="btnNuevoCalculo">Nuevo</button>
+      <button type="button" class="btn-secundario" id="btnInforme">${ICONOS.documento}Informe</button>
+      <button type="button" class="btn-principal" id="btnGuardar">${opts.editando ? 'Actualizar' : 'Guardar'}</button>
+    </div>
+    ${opts.editando ? '<button type="button" class="btn-enlace" id="btnGuardarComoNueva">Guardar como hipoteca nueva</button>' : ''}`);
 
   return partes.join('');
 }
 
-function renderEscenarios(escenarios, tipo) {
+/** Índice (fraccionario) del mes actual en el gráfico de capital (0 = firma). */
+function indiceHoy(anual, pagadas) {
+  let acum = 0;
+  for (let i = 0; i < anual.length; i++) {
+    const m = anual[i].meses || 12;
+    if (pagadas <= acum + m) return i + (pagadas - acum) / m;
+    acum += m;
+  }
+  return anual.length;
+}
+
+function renderHero(res) {
+  const t0 = res.tramos[0];
+  if (res.tramos.length === 1) {
+    return `
+      <section class="card hero">
+        <span class="hero-etq">Cuota mensual</span>
+        <div class="hero-valor">${euro(res.cuotaPrimera)}<span>/mes</span></div>
+        <div class="hero-sub">${num(res.anosTotal)} años · ${res.mesesTotal} cuotas · TIN ${pct(t0.tinAnual)}</div>
+      </section>`;
+  }
+  const muchos = res.tramos.length > 3;
+  const filas = res.tramos.map((t) => {
+    const { tit, det } = etiquetaTramo(res.tipo, t);
+    return muchos
+      ? `<tr><td>${tit}</td><td>${t.euribor != null ? pct(t.euribor) : '—'}</td><td>${pct(t.tinAnual)}</td><td>${euro0(t.cuota)}</td></tr>`
+      : `<div class="tramo"><div><div class="t-tit">${tit}</div><div class="t-det">${det}</div></div><div class="t-cuota">${euro(t.cuota)}</div></div>`;
+  }).join('');
+  const ultima = res.tramos[res.tramos.length - 1].cuota;
+  return `
+    <section class="card hero">
+      <span class="hero-etq">Cuota inicial</span>
+      <div class="hero-valor">${euro(res.cuotaPrimera)}<span>/mes</span></div>
+      <div class="hero-sub">${num(res.anosTotal)} años · ${res.mesesTotal} cuotas · después ${euro0(ultima)}/mes</div>
+      ${muchos
+        ? `<div class="tabla-scroll hero-tabla"><table class="tabla"><thead><tr><th>Periodo</th><th>Euríbor</th><th>TIN</th><th>Cuota</th></tr></thead><tbody>${filas}</tbody></table></div>`
+        : `<div class="tramos">${filas}</div>`}
+    </section>`;
+}
+
+function renderEnCurso({ situacion: s, revision }, res, fechaFirma) {
+  let cuerpo;
+  if (s.sinEmpezar) {
+    cuerpo = `<p class="muted">Aún no has empezado a pagar. La primera cuota será en <strong>${mesLargo(sumarMeses(fechaFirma, 1))}</strong>.</p>`;
+  } else if (s.terminada) {
+    cuerpo = `<p class="muted">Según el cuadro, esta hipoteca quedó pagada en <strong>${mesLargo(s.fechaFin)}</strong>.</p>`;
+  } else {
+    cuerpo = `
+      <div class="progreso" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(s.porcentajeAmortizado)}">
+        <div class="progreso-barra" style="width:${Math.min(100, s.porcentajeAmortizado).toFixed(1)}%"></div>
+      </div>
+      <div class="progreso-txt"><span>${pct(s.porcentajeAmortizado, 1)} del capital amortizado</span><span>${s.pagadas} de ${s.pagadas + s.restantes} cuotas</span></div>
+      <div class="metricas metricas-planas">
+        ${metrica('Capital pendiente', euro0(s.pendiente))}
+        ${metrica('Próxima cuota', euro(s.cuotaSiguiente))}
+        ${metrica('Intereses pagados', euro0(s.interesesPagados), `quedan ${euro0(s.interesesRestantes)}`)}
+        ${metrica('Fin del préstamo', mesMedio(s.fechaFin), `quedan ${duracion(s.restantes)}`)}
+      </div>`;
+    if (revision) {
+      const sube = revision.diferencia > 0.5;
+      const baja = revision.diferencia < -0.5;
+      cuerpo += `
+        <div class="aviso-revision ${sube ? 'sube' : baja ? 'baja' : ''}">
+          <div class="ar-tit">${revision.esInicioVariable ? 'Empieza el tramo variable' : 'Próxima revisión'} · ${mesLargo(sumarMeses(fechaFirma, revision.mes))}</div>
+          <div class="ar-txt">Con el último Euríbor publicado (${pct(revision.euriborNuevo, 3)}), tu cuota pasaría de
+            <strong>${euro(revision.cuotaActual)}</strong> a <strong>${euro(revision.cuotaNueva)}</strong>
+            ${Math.abs(revision.diferencia) >= 0.5 ? `(${euroSigno(revision.diferencia)}/mes)` : '(sin cambios)'}.</div>
+          <div class="ar-nota">Estimación: el banco aplica el Euríbor de referencia que fije tu escritura (normalmente el publicado uno o dos meses antes).</div>
+        </div>`;
+    }
+  }
+  return tarjeta(`Tu hipoteca hoy · ${mesMedio(s.hoy)}`, cuerpo, { cls: 'card-encurso' });
+}
+
+function renderEscenarios(escenarios, tipo, cfg) {
   const filas = escenarios.map((e) => {
     const esBase = e.delta === 0;
-    const cls = esBase ? 'destacado' : '';
-    const deltaTxt = e.delta === 0 ? 'Actual' : (e.delta > 0 ? `+${num(e.delta)}` : num(e.delta));
+    const deltaTxt = esBase ? 'Actual' : (e.delta > 0 ? `+${num(e.delta)}` : num(e.delta));
     const deltaCls = e.delta > 0 ? 'delta-pos' : (e.delta < 0 ? 'delta-neg' : 'escenario-base');
     return `
-      <tr class="${cls}">
+      <tr class="${esBase ? 'destacado' : ''}">
         <td><span class="${deltaCls}">${deltaTxt}</span></td>
         <td>${pct(e.euribor)}</td>
         <td>${euro0(e.cuotaVariable)}</td>
-        <td>${euro0(e.importeTotal)}</td>
+        <td>${euro0(e.totalIntereses)}</td>
       </tr>`;
   }).join('');
-
-  return `
-    <div class="card">
-      <h3>Escenarios de Euríbor</h3>
-      <p class="muted" style="margin:-6px 0 12px">Cómo cambia ${tipo === 'mixta' ? 'la cuota del tramo variable' : 'tu cuota'} y el total según evolucione el Euríbor.</p>
-      <div class="tabla-scroll">
-        <table class="tabla">
-          <thead><tr><th>Variación</th><th>Euríbor</th><th>Cuota</th><th>Total</th></tr></thead>
-          <tbody>${filas}</tbody>
-        </table>
-      </div>
-    </div>`;
+  const tray = Array.isArray(cfg.euriborAnual) && cfg.euriborAnual.length;
+  const sub = tipo === 'mixta'
+    ? 'Cuota del tramo variable e intereses totales según evolucione el Euríbor.'
+    : 'Cuota e intereses totales según evolucione el Euríbor.';
+  return tarjeta('Escenarios de Euríbor', `
+    ${graficoSensibilidad(escenarios)}
+    <div class="tabla-scroll">
+      <table class="tabla">
+        <thead><tr><th>Var.</th><th>Euríbor${tray ? ' año 1' : ''}</th><th>Cuota</th><th>Intereses</th></tr></thead>
+        <tbody>${filas}</tbody>
+      </table>
+    </div>
+    ${tray ? '<p class="nota">Con Euríbor año a año, cada escenario desplaza toda la trayectoria.</p>' : ''}`,
+  { sub, cls: 'card-grafico' });
 }
 
 function renderCosteProductos(c) {
   if (!c.hayProductos) {
-    return `
-      <div class="card">
-        <h3>Coste de productos (según el TAE)</h3>
-        <p class="muted">La TAE indicada (${pct(c.taeObjetivo)}) no supera a la calculada con tu TIN (${pct(c.taeBase)}), así que no hay coste de productos vinculados que deducir.</p>
-      </div>`;
+    return tarjeta('Coste de productos según la TAE', `<p class="muted">La TAE indicada (${pct(c.taeObjetivo)}) no supera la calculada con tu TIN (${pct(c.taeBase)}), así que no hay coste de productos vinculados que deducir.</p>`);
   }
-  return `
-    <div class="card">
-      <h3>Coste de productos vinculados (según el TAE)</h3>
-      <p class="muted" style="margin:-6px 0 12px">El TAE del banco es mayor que el de tu TIN; la diferencia equivale a este coste de productos.</p>
-      <div class="comparativa2">
-        <div class="opcion"><span class="o-tit">TAE del banco</span><span class="o-val">${pct(c.taeObjetivo)}</span></div>
-        <div class="opcion"><span class="o-tit">TAE solo con tu TIN</span><span class="o-val">${pct(c.taeBase)}</span></div>
-      </div>
-      <div class="metricas" style="margin-top:12px">
-        <div class="metrica"><span class="m-etq">Coste estimado</span><span class="m-val">${euro0(c.costeAnual)}<span style="font-size:.9rem;font-weight:600">/año</span></span></div>
-        <div class="metrica"><span class="m-etq">A lo largo del préstamo</span><span class="m-val">${euro0(c.costeTotal)}</span></div>
-      </div>
-      <p class="nota" style="margin:12px 0">≈ ${euro(c.costeMensual)}/mes en productos vinculados.</p>
-      <button type="button" class="btn-secundario" id="btnUsarCoste" data-coste="${Math.round(c.costeAnual)}">Usar en «Gastos vinculados» y recalcular</button>
-    </div>`;
+  return tarjeta('Coste de productos según la TAE', `
+    <div class="comparativa2">
+      <div class="alternativa"><span class="o-tit">TAE del banco</span><span class="o-val">${pct(c.taeObjetivo)}</span></div>
+      <div class="alternativa"><span class="o-tit">TAE solo con tu TIN</span><span class="o-val">${pct(c.taeBase)}</span></div>
+    </div>
+    <div class="metricas metricas-planas">
+      ${metrica('Coste estimado', `${euro0(c.costeAnual)}<small>/año</small>`, `≈ ${euro(c.costeMensual)}/mes`)}
+      ${metrica('En todo el préstamo', euro0(c.costeTotal))}
+    </div>
+    <button type="button" class="btn-secundario" id="btnUsarCoste">Usar en «Gastos vinculados» y recalcular</button>`,
+  { sub: 'La TAE del banco es mayor que la de tu TIN; la diferencia equivale a este coste de productos (seguros, etc.).' });
 }
 
 function renderBonificacion(b) {
   const bon = b.bonificado;
   const sin = b.sinBonificar;
-  const compensa = b.compensa;
-  return `
-    <div class="card">
-      <h3>¿Compensa la bonificación?</h3>
-      <p class="muted" style="margin:-6px 0 12px">Coste total contratando los productos (TIN reducido) frente a no contratarlos (TIN +${pct(b.incremento)}).</p>
-      <div class="comparativa2">
-        <div class="opcion ${compensa ? 'mejor-opcion' : ''}">
-          <span class="o-tit">Bonificada</span>
-          <span class="o-val">${euro0(bon.importeFinal)}</span>
-          <div class="o-sub">cuota ${euro0(bon.cuotaPrimera)} · incl. productos</div>
-        </div>
-        <div class="opcion ${!compensa ? 'mejor-opcion' : ''}">
-          <span class="o-tit">Sin bonificar</span>
-          <span class="o-val">${euro0(sin.importeFinal)}</span>
-          <div class="o-sub">cuota ${euro0(sin.cuotaPrimera)} · sin productos</div>
-        </div>
+  return tarjeta('¿Compensa la bonificación?', `
+    <div class="comparativa2">
+      <div class="alternativa ${b.compensa ? 'mejor-opcion' : ''}">
+        <span class="o-tit">Con productos</span>
+        <span class="o-val">${euro0(bon.importeFinal)}</span>
+        <div class="o-sub">cuota ${euro0(bon.cuotaPrimera)} · TIN reducido</div>
       </div>
-      <div class="veredicto ${compensa ? 'si' : 'no'}">
-        ${compensa
-          ? `Compensa bonificar: ahorras ${euro(b.diferencia)}`
-          : `No compensa: bonificar cuesta ${euro(b.diferencia)} más`}
+      <div class="alternativa ${!b.compensa ? 'mejor-opcion' : ''}">
+        <span class="o-tit">Sin productos</span>
+        <span class="o-val">${euro0(sin.importeFinal)}</span>
+        <div class="o-sub">cuota ${euro0(sin.cuotaPrimera)} · TIN +${pct(b.incremento)}</div>
       </div>
-    </div>`;
+    </div>
+    <div class="veredicto ${b.compensa ? 'si' : 'no'}">
+      ${b.compensa ? `Compensa bonificar: ahorras ${euro0(b.diferencia)}` : `No compensa: bonificar cuesta ${euro0(b.diferencia)} más`}
+    </div>`, { sub: 'Coste total contratando los productos vinculados frente a no contratarlos.' });
 }
 
 function renderAmortizacionAnticipada(a) {
   const modoTxt = a.modo === 'plazo' ? 'reducir plazo' : 'reducir cuota';
-  const filasMeses = a.mesesAhorrados > 0
-    ? `<div class="kv"><span class="k">Plazo</span><span class="v">${a.mesesReales} meses <small>(−${a.mesesAhorrados})</small></span></div>`
-    : `<div class="kv"><span class="k">Cuota final</span><span class="v">${euro(a.cuotaFinal)} <small>(desde ${euro0(a.cuotaInicial)})</small></span></div>`;
-  return `
-    <div class="card">
-      <h3>Amortización anticipada · ${modoTxt}</h3>
-      <div class="metricas" style="margin-bottom:12px">
-        <div class="metrica">
-          <span class="m-etq">Ahorro en intereses</span>
-          <span class="m-val pos">${euro0(a.ahorroIntereses)}</span>
-        </div>
-        <div class="metrica">
-          <span class="m-etq">${a.mesesAhorrados > 0 ? 'Tiempo ahorrado' : 'Cuota nueva'}</span>
-          <span class="m-val">${a.mesesAhorrados > 0 ? `${(a.mesesAhorrados / 12).toFixed(1)} años` : euro0(a.cuotaFinal)}</span>
-        </div>
-      </div>
-      <div class="kv"><span class="k">Aportado de más (capital)</span><span class="v">${euro(a.totalExtra)}</span></div>
-      ${filasMeses}
-      ${a.totalComisiones > 0 ? `<div class="kv"><span class="k">Comisión por amortizar</span><span class="v">${euro(a.totalComisiones)}</span></div>` : ''}
-      <div class="kv total"><span class="k">Intereses totales con amortización</span><span class="v">${euro(a.totalIntereses)}</span></div>
-    </div>`;
+  return tarjeta(`Amortización anticipada · ${modoTxt}`, `
+    <div class="metricas metricas-planas">
+      ${metrica('Ahorro en intereses', euro0(a.ahorroIntereses), '', 'pos')}
+      ${a.mesesAhorrados > 0
+        ? metrica('Terminas antes', duracion(a.mesesAhorrados), `${a.mesesReales} cuotas en total`)
+        : metrica('Cuota nueva', euro0(a.cuotaFinal), `antes ${euro0(a.cuotaInicial)}`)}
+    </div>
+    ${kv('Aportado de más (capital)', euro(a.totalExtra))}
+    ${a.totalComisiones > 0 ? kv('Comisión por amortizar', euro(a.totalComisiones)) : ''}
+    ${kv('Intereses totales con aportaciones', euro(a.totalIntereses))}
+    ${kv('Ahorro neto <small>(intereses + vinculados − comisiones)</small>', euro(a.ahorroNeto), 'total')}`);
 }
 
 function renderImpuestos(imp, res) {
   const lineaImpuesto = imp.obraNueva
-    ? `<div class="kv"><span class="k">IVA <small>(${pct(imp.ivaPct)})</small></span><span class="v">${euro(imp.valorIVA)}</span></div>`
-    : `<div class="kv"><span class="k">ITP <small>(${pct(imp.itpPct)})</small></span><span class="v">${euro(imp.valorITP)}</span></div>`;
-
+    ? kv(`${imp.ccaa === 'Canarias' ? 'IGIC' : 'IVA'} <small>(${pct(imp.ivaPct, 1)})</small>`, euro(imp.valorIVA))
+    : kv(`ITP <small>(${pct(imp.itpPct, 1)})</small>`, euro(imp.valorITP));
   const costeTotalReal = imp.valorInmueble + imp.impuestosTotales + res.totalIntereses + res.comisionApertura + res.gastosVinculados;
-
-  return `
-    <div class="card">
-      <h3>Impuestos y gastos de compra · ${esc(imp.ccaa)}</h3>
-      ${lineaImpuesto}
-      <div class="kv"><span class="k">AJD <small>(${pct(imp.ajdPct)})</small></span><span class="v">${euro(imp.valorAJD)}</span></div>
-      <div class="kv"><span class="k">Notaría + Registro + Gestoría</span><span class="v">${euro(imp.gastosFijos)}</span></div>
-      <div class="kv total"><span class="k">Total impuestos y gastos</span><span class="v">${euro(imp.impuestosTotales)} <small>(${pct(imp.porcentaje)})</small></span></div>
-      <div style="height:14px"></div>
-      <div class="kv"><span class="k">Entrada <small>(precio − hipoteca)</small></span><span class="v">${euro(imp.entrada)}</span></div>
-      <div class="kv"><span class="k">Ahorro necesario <small>(entrada + gastos + comisión)</small></span><span class="v" style="color:var(--aviso)">${euro(imp.ahorroNecesario)}</span></div>
-      <div class="kv total"><span class="k">Coste total real <small>(vivienda + gastos + intereses)</small></span><span class="v">${euro(costeTotalReal)}</span></div>
-    </div>`;
+  return tarjeta(`Impuestos y gastos de compra · ${esc(imp.ccaa)}`, `
+    ${lineaImpuesto}
+    ${imp.obraNueva ? kv(`AJD <small>(${pct(imp.ajdPct)})</small>`, euro(imp.valorAJD)) : ''}
+    ${kv('Notaría, registro y gestoría', euro(imp.gastosFijos))}
+    ${kv(`Total impuestos y gastos <small>(${pct(imp.porcentaje, 1)})</small>`, euro(imp.impuestosTotales), 'total')}
+    <div class="separador"></div>
+    ${kv('Entrada <small>(precio − hipoteca)</small>', euro(imp.entrada))}
+    ${kv('Ahorro necesario <small>(entrada + gastos + comisión)</small>', `<span class="txt-aviso">${euro(imp.ahorroNecesario)}</span>`)}
+    ${kv('Coste total real <small>(vivienda + gastos + intereses)</small>', euro(costeTotalReal), 'total')}
+    ${imp.obraNueva ? '' : '<p class="nota">Segunda mano: la compraventa tributa por ITP y no paga AJD. El AJD de la escritura de hipoteca lo paga el banco.</p>'}`,
+  { sub: 'Estimación con los tipos generales de cada comunidad; puede variar por bonificaciones (edad, familia numerosa, precio…).' });
 }
 
-function renderAmortizacion(fuente, conExtra) {
-  const filasAnual = fuente.resumenAnual.map((a) => `
+function renderCuadro(filas, anual, et, conExtra, situacion) {
+  const hoyMes = situacion && !situacion.sinEmpezar && !situacion.terminada ? situacion.pagadas : null;
+  const etAno = et.ano(anual);
+  const filasAnual = anual.map((a, i) => `
     <tr>
-      <td>Año ${a.ano}</td>
+      <td>${etAno(i)}</td>
       <td>${euro0(a.cuota)}</td>
       <td>${euro0(a.interes)}</td>
       <td>${euro0(a.amortizado)}</td>
       <td>${euro0(a.pendiente)}</td>
     </tr>`).join('');
 
-  const filasMes = fuente.filas.map((f) => `
-    <tr${f.extra > 0 ? ' class="destacado"' : ''}>
-      <td>${f.mes}</td>
+  const filasMes = filas.map((f) => `
+    <tr class="${f.extra > 0 ? 'destacado' : ''}${f.mes === hoyMes ? ' fila-hoy' : ''}">
+      <td>${et.mes(f.mes)}</td>
       <td>${euro0(f.cuota)}</td>
       <td>${euro0(f.interes)}</td>
       <td>${euro0(f.amortizado)}</td>
@@ -340,19 +388,16 @@ function renderAmortizacion(fuente, conExtra) {
   return `
     <details class="acordeon">
       <summary>
-        <span>Cuadro de amortización <em>(modelo francés${conExtra ? ', con aportaciones' : ''})</em></span>
+        <span>Cuadro de amortización <em>(francés${conExtra ? ', con aportaciones' : ''})</em></span>
         <svg class="chevron" viewBox="0 0 24 24" width="20" height="20"><path d="M8 10l4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </summary>
       <div class="acordeon-cuerpo">
         <div class="cuadro-acciones">
-          <div class="segmented compacto seg-opciones" id="cuadroVista">
+          <div class="segmented compacto" id="cuadroVista">
             <button type="button" class="seg activa" data-cuadro="anual">Anual</button>
             <button type="button" class="seg" data-cuadro="mensual">Mensual</button>
           </div>
-          <button type="button" class="btn-csv" id="btnExportCuadro">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            CSV
-          </button>
+          <button type="button" class="btn-mini" id="btnExportCuadro">${ICONOS.descarga} CSV</button>
         </div>
         <div class="tabla-scroll" id="cuadroAnual">
           <table class="tabla">
@@ -371,36 +416,280 @@ function renderAmortizacion(fuente, conExtra) {
 }
 
 // ----------------------------------------------------------------------------
-//  Render de la lista de hipotecas guardadas
+//  Guardadas
 // ----------------------------------------------------------------------------
 
-export function renderTarjetaGuardada(h) {
-  const r = h.resumen || {};
+/**
+ * Tarjeta de una hipoteca guardada.
+ * @param {object} h  Registro guardado.
+ * @param {object} calc  { resumen, situacion } recalculado (situacion si en curso).
+ */
+export function renderTarjetaGuardada(h, calc) {
+  const r = calc.resumen;
   const fecha = h.creada ? new Date(h.creada).toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
-  const multi = (r.numTramos ?? (r.tipo === 'mixta' ? 2 : 1)) > 1;
-  const cuotaB = r.cuotaSegunda ?? r.cuotaVariable ?? r.cuotaPrimera;
-  const cuotaTxt = multi ? `${euro0(r.cuotaPrimera)} → ${euro0(cuotaB)}` : euro0(r.cuotaPrimera);
+  const multi = r.numTramos > 1;
+  const cuotaTxt = multi ? `${euro0(r.cuotaPrimera)} → ${euro0(r.cuotaSegunda)}` : euro0(r.cuotaPrimera);
+  const s = calc.situacion;
+  const enCurso = s && !s.sinEmpezar && !s.terminada
+    ? `<div class="th-curso"><div class="progreso mini"><div class="progreso-barra" style="width:${Math.min(100, s.porcentajeAmortizado).toFixed(1)}%"></div></div><span>Hoy debes ${euro0(s.pendiente)} · quedan ${duracion(s.restantes)}</span></div>` : '';
+  const tipo = TIPO_CLASE[r.tipo] || '';
   return `
-    <div class="tarjeta-hipo" data-id="${h.id}">
+    <article class="tarjeta-hipo" data-id="${Number(h.id)}">
       <div class="th-top">
-        <div>
+        <div class="th-titulos">
           <div class="th-nombre">${esc(h.nombre)}</div>
-          <div class="th-meta">${euro0(r.capital)} · ${num(r.anosTotal)} años · ${fecha}</div>
+          <div class="th-meta">${h.banco ? `${esc(h.banco)} · ` : ''}${euro0(r.capital)} · ${num(r.anosTotal)} años · ${esc(fecha)}</div>
         </div>
-        <span class="th-badge ${r.tipo}">${nombreTipo(r.tipo)}</span>
+        <span class="th-badge ${tipo}">${nombreTipo(r.tipo)}</span>
       </div>
+      ${enCurso}
       <div class="th-grid">
         <div><span class="e">Cuota</span><span class="v">${cuotaTxt}</span></div>
-        <div><span class="e">Intereses</span><span class="v">${euro0(r.totalIntereses)}</span></div>
-        <div><span class="e">TAE</span><span class="v">${pct(r.tae)}</span></div>
+        <div><span class="e">Coste total</span><span class="v">${euro0(r.importeFinal)}</span></div>
+        <div><span class="e">TAE</span><span class="v">${pct(r.tae)}${r.productosDesdeTae ? '*' : ''}</span></div>
       </div>
+      ${h.notas ? `<p class="th-notas">${esc(h.notas)}</p>` : ''}
       <div class="th-acciones">
-        <button type="button" data-accion="ver">Ver detalle</button>
-        <button type="button" data-accion="borrar" class="peligro">Borrar</button>
+        <button type="button" data-accion="ver">${ICONOS.lapiz}Abrir</button>
+        <button type="button" data-accion="duplicar">${ICONOS.copiar}Duplicar</button>
+        <button type="button" data-accion="borrar" class="peligro" aria-label="Borrar «${esc(h.nombre)}»">${ICONOS.papelera}</button>
       </div>
+    </article>`;
+}
+const TIPO_CLASE = { fija: 'fija', variable: 'variable', mixta: 'mixta' };
+
+export function estadoVacio(titulo, icono = '', accion = '') {
+  return `<div class="vacio">${icono}<p>${esc(titulo)}</p>${accion}</div>`;
+}
+
+// ----------------------------------------------------------------------------
+//  Herramientas
+// ----------------------------------------------------------------------------
+
+export const HERRAMIENTAS = [
+  { id: 'asequibilidad', icono: 'casa', titulo: '¿Cuánto me prestan?', desc: 'Hipoteca y precio de vivienda máximos según tus ingresos y ahorros.' },
+  { id: 'cambio', icono: 'cambio', titulo: 'Cambiar de hipoteca', desc: 'Subrogación o cambio de banco: ¿compensa la oferta con sus costes?' },
+  { id: 'invertir', icono: 'balanza', titulo: 'Amortizar o invertir', desc: '¿Mejor adelantar dinero a la hipoteca o invertirlo?' },
+];
+
+export function renderTarjetasHerramientas() {
+  return HERRAMIENTAS.map((h) => `
+    <button type="button" class="tool-card" data-herramienta="${h.id}">
+      <span class="tool-icono">${ICONOS[h.icono]}</span>
+      <span class="tool-txt"><strong>${h.titulo}</strong><small>${h.desc}</small></span>
+      <span class="tool-flecha">${ICONOS.flecha}</span>
+    </button>`).join('') + `
+    <div class="tool-pista">
+      <span class="tool-icono">${ICONOS.calendario}</span>
+      <span class="tool-txt"><strong>¿Ya tienes hipoteca?</strong><small>En <em>Calcular</em>, activa «Hipoteca en curso» con tu fecha de firma: verás lo que debes hoy, el cuadro con fechas reales y tu próxima revisión del Euríbor.</small></span>
     </div>`;
 }
 
-export function estadoVacio(titulo, svg) {
-  return `<div class="vacio">${svg || ''}<p>${esc(titulo)}</p></div>`;
+/** Barra segmentada (HTML) con leyenda de valores. */
+function barraSegmentada(partes) {
+  const total = partes.reduce((s, p) => s + Math.max(0, p.valor), 0) || 1;
+  return `
+    <div class="barra-seg" role="img" aria-label="${esc(partes.map((p) => `${p.nombre}: ${euro0(p.valor)}`).join(', '))}">
+      ${partes.filter((p) => p.valor > 0).map((p) => `<span style="flex:${(p.valor / total).toFixed(4)};background:${p.color}"></span>`).join('')}
+    </div>
+    <div class="g-leyenda g-leyenda-valores">
+      ${partes.map((p) => `<span><i style="background:${p.color}"></i>${esc(p.nombre)} <b>${euro0(p.valor)}</b></span>`).join('')}
+    </div>`;
 }
+
+export function renderAsequibilidad(a, entrada) {
+  const limiteTxt = a.limitante === 'ahorros'
+    ? 'Lo que te limita son los <strong>ahorros</strong>: el banco financia como máximo el ' + pct(entrada.financiacionPct, 0) + ' del precio y el resto, más los gastos, sale de tu bolsillo.'
+    : 'Lo que te limita son los <strong>ingresos</strong>: con más hipoteca la cuota superaría el ' + pct(entrada.ratioMax, 0) + ' de tus ingresos.';
+  let objetivo = '';
+  if (a.objetivo) {
+    const o = a.objetivo;
+    const problemas = [];
+    if (o.faltaAhorro > 0.5) problemas.push(`te faltan unos <strong>${euro0(o.faltaAhorro)}</strong> de ahorro (el banco no suele financiar más del ${pct(entrada.financiacionPct, 0)})`);
+    if (o.excesoCuota > 0.5) problemas.push(`la cuota (${euro0(o.cuota)}) supera en <strong>${euro0(o.excesoCuota)}</strong> tu máximo`);
+    objetivo = tarjeta(`Vivienda de ${euro0(o.precio)}`, `
+      <div class="veredicto ${o.viable ? 'si' : 'no'}">${o.viable ? 'Te llega' : 'No te llega'}</div>
+      ${kv('Hipoteca necesaria', `${euro0(o.capitalNecesario)} <small>(${pct(o.financiacionPct, 0)} del precio)</small>`)}
+      ${kv('Impuestos y gastos de compra', euro0(o.impuestos))}
+      ${kv('Cuota', `${euro0(o.cuota)}/mes`)}
+      ${kv('Endeudamiento', pct(o.ratio, 1), 'total')}
+      ${problemas.length ? `<p class="nota">Para que encaje: ${problemas.join(' y ')}.</p>` : ''}`);
+  }
+  const avisoEdad = entrada.edad > 0 && entrada.edad + entrada.anos > 75
+    ? `<p class="nota nota-aviso">Terminarías de pagar con ${entrada.edad + entrada.anos} años. Muchas entidades no conceden hipotecas que acaben después de los 70-75 años: quizá tengas que acortar el plazo.</p>` : '';
+
+  return `
+    <section class="card hero">
+      <span class="hero-etq">Precio máximo de vivienda</span>
+      <div class="hero-valor">${euro0(a.precioMax)}</div>
+      <div class="hero-sub">con una hipoteca de ${euro0(a.capital)} · cuota ${euro0(a.cuota)}/mes</div>
+      <div class="hero-barra">${barraSegmentada([
+        { nombre: 'Hipoteca', valor: a.capital, color: 'var(--serie-1)' },
+        { nombre: 'Entrada', valor: a.entrada, color: 'var(--serie-2)' },
+        { nombre: 'Impuestos y gastos', valor: a.impuestos.impuestosTotales, color: 'var(--serie-3)' },
+      ])}</div>
+    </section>
+    <p class="explica">${limiteTxt}</p>
+    ${avisoEdad}
+    <div class="metricas">
+      ${metrica('Cuota máxima', `${euro0(a.cuotaMax)}<small>/mes</small>`, `${pct(entrada.ratioMax, 0)} de ingresos − deudas`)}
+      ${metrica('Hipoteca máx. por ingresos', euro0(a.capitalMaxIngresos), `a ${num(entrada.anos)} años al ${pct(entrada.tin)}`)}
+      ${metrica('Ahorro necesario', euro0(a.ahorroNecesario), 'entrada + gastos')}
+      ${metrica('Endeudamiento', pct(a.ratio, 1), 'con la hipoteca propuesta')}
+    </div>
+    ${objetivo}
+    <p class="nota">Orientativo. Cada banco aplica sus propios criterios (estabilidad laboral, tasación, edad…). Los gastos usan las tablas de impuestos de la app.</p>`;
+}
+
+export function renderCambio(c) {
+  const eq = c.mesesEquilibrio;
+  const eqTxt = c.costesCambio <= 0.5
+    ? 'El cambio no tiene costes.'
+    : eq == null ? 'Con el ahorro mensual no llegas a recuperar los costes del cambio.'
+      : eq === 0 ? 'Los costes se recuperan desde el primer mes.'
+        : `Recuperas los costes del cambio en <strong>${duracion(eq)}</strong>.`;
+  const avisoPlazo = c.nueva.mesesTotal > c.actual.mesesTotal && c.ahorroMensual > 0 && !c.compensa
+    ? '<p class="nota nota-aviso">La cuota baja porque alargas el plazo, pero en total pagas más.</p>' : '';
+  return `
+    <section class="card hero ${c.compensa ? 'hero-si' : 'hero-no'}">
+      <span class="hero-etq">${c.compensa ? 'Cambiar te ahorra' : 'Cambiar te cuesta'}</span>
+      <div class="hero-valor">${euro0(Math.abs(c.ahorroTotal))}</div>
+      <div class="hero-sub">en total, ya descontados ${euro0(c.costesCambio)} de costes del cambio</div>
+    </section>
+    <div class="comparativa2">
+      <div class="alternativa ${!c.compensa ? 'mejor-opcion' : ''}">
+        <span class="o-tit">Seguir como estás</span>
+        <span class="o-val">${euro0(c.pagoActual)}<small>/mes</small></span>
+        <div class="o-sub">intereses ${euro0(c.actual.totalIntereses)}</div>
+      </div>
+      <div class="alternativa ${c.compensa ? 'mejor-opcion' : ''}">
+        <span class="o-tit">Cambiar</span>
+        <span class="o-val">${euro0(c.pagoNueva)}<small>/mes</small></span>
+        <div class="o-sub">intereses ${euro0(c.nueva.totalIntereses)}</div>
+      </div>
+    </div>
+    <p class="explica">${eqTxt} ${c.ahorroMensual > 0.5 ? `Pagas ${euro0(c.ahorroMensual)} menos al mes (cuota + productos).` : c.ahorroMensual < -0.5 ? `Pagas ${euro0(-c.ahorroMensual)} más al mes (cuota + productos).` : ''}</p>
+    ${avisoPlazo}
+    ${tarjeta('Ahorro acumulado', graficoAhorroAcumulado(c.serie, c.mesesEquilibrio), { cls: 'card-grafico', sub: 'Lo que llevas ahorrado en pagos menos lo que costó cambiar.' })}
+    ${tarjeta('Detalle', `
+      ${kv('Coste restante actual <small>(intereses + productos)</small>', euro0(c.costeActual))}
+      ${kv('Coste con la oferta <small>(intereses + productos + cambio)</small>', euro0(c.costeNueva))}
+      ${c.comisionCancelacion > 0 ? kv('Comisión del banco actual', euro0(c.comisionCancelacion)) : ''}
+      ${c.nueva.comisionApertura > 0 ? kv('Comisión de apertura nueva', euro0(c.nueva.comisionApertura)) : ''}
+      ${kv('TAE actual / oferta', `${pct(c.actual.tae)} → ${pct(c.nueva.tae)}`)}
+      ${kv(c.compensa ? 'Ahorro total' : 'Sobrecoste total', euro0(Math.abs(c.ahorroTotal)), 'total')}`)}
+    <p class="nota">Ambos préstamos se calculan a tipo constante. Si alguno es variable, usa diferencial + Euríbor actual como TIN.</p>`;
+}
+
+export function renderAmortizarInvertir(r, entrada) {
+  const ganaA = r.ganador === 'amortizar';
+  const titulo = r.ganador === 'empate' ? 'Prácticamente empatados' : (ganaA ? 'Mejor amortizar' : 'Mejor invertir');
+  const eq = r.rentabilidadEquilibrio;
+  const eqTxt = eq == null
+    ? ''
+    : eq === 0
+      ? 'Invertir compensa con cualquier rentabilidad positiva (amortizar apenas ahorra intereses).'
+      : `Invertir solo compensa si consigues más de un <strong>${pct(eq)}</strong> anual bruto${entrada.aplicarIRPF ? ' (ya contando el IRPF)' : ''}. Amortizar es un rendimiento seguro; la inversión tiene riesgo.`;
+  return `
+    <section class="card hero ${r.ganador === 'empate' ? '' : 'hero-si'}">
+      <span class="hero-etq">${titulo}</span>
+      <div class="hero-valor">${euro0(Math.abs(r.diferencia))}</div>
+      <div class="hero-sub">más de patrimonio al final del plazo (${duracion(r.base.mesesTotal)})</div>
+    </section>
+    <p class="explica">${eqTxt}</p>
+    <div class="comparativa2">
+      <div class="alternativa ${ganaA ? 'mejor-opcion' : ''}">
+        <span class="o-tit">Amortizar</span>
+        <span class="o-val">${euro0(r.amortizar.final)}</span>
+        <div class="o-sub">${r.mesesAhorrados > 0 ? `acabas ${duracion(r.mesesAhorrados)} antes` : 'cuota más baja'} · ${euro0(r.interesesAhorrados)} menos de intereses</div>
+      </div>
+      <div class="alternativa ${r.ganador === 'invertir' ? 'mejor-opcion' : ''}">
+        <span class="o-tit">Invertir</span>
+        <span class="o-val">${euro0(r.invertir.final)}</span>
+        <div class="o-sub">al ${pct(entrada.rentabilidad, 1)} anual${entrada.aplicarIRPF ? `, tras ${euro0(r.invertir.impuesto)} de IRPF` : ''}</div>
+      </div>
+    </div>
+    ${tarjeta('Patrimonio neto', graficoAmortizarInvertir(r.serie), { cls: 'card-grafico', sub: 'Lo invertido menos lo que aún debes, en cada escenario.' })}
+    ${tarjeta('Detalle', `
+      ${kv('Amortizar · invertido después', euro0(r.amortizar.aportado))}
+      ${kv('Amortizar · ganancia (IRPF)', `${euro0(r.amortizar.ganancia)} <small>(${euro0(r.amortizar.impuesto)})</small>`)}
+      ${kv('Invertir · aportado', euro0(r.invertir.aportado))}
+      ${kv('Invertir · ganancia (IRPF)', `${euro0(r.invertir.ganancia)} <small>(${euro0(r.invertir.impuesto)})</small>`)}
+      ${r.comisiones > 0 ? kv('Comisiones por amortizar', euro0(r.comisiones)) : ''}
+      ${kv('Diferencia final', `${ganaA ? 'Amortizar' : 'Invertir'} +${euro0(Math.abs(r.diferencia))}`, 'total')}`)}
+    <p class="nota">Cada mes sale el mismo dinero en los dos escenarios (cuota + aportación). Al amortizar, lo que se libera (cuota más baja o cuotas que ya no pagas) se invierte a la misma rentabilidad. IRPF del ahorro al final sobre la ganancia: ${ESCALA_AHORRO.map((t) => `${t.tipo} %${Number.isFinite(t.hasta) ? ` hasta ${num(t.hasta)} €` : ' después'}`).join(', ')} (territorio común; Navarra y País Vasco tienen escala propia).</p>`;
+}
+
+// ----------------------------------------------------------------------------
+//  Comparador
+// ----------------------------------------------------------------------------
+
+/** Pastillas de selección del comparador. */
+export function renderPildoras(lista, seleccion) {
+  return lista.map((h) => `
+    <button type="button" class="pildora-sel ${seleccion.has(h.id) ? 'sel' : ''}" data-id="${Number(h.id)}" aria-pressed="${seleccion.has(h.id)}">
+      ${esc(h.nombre)}
+    </button>`).join('');
+}
+
+// ----------------------------------------------------------------------------
+//  Informe imprimible
+// ----------------------------------------------------------------------------
+
+/** Parámetros legibles de una configuración (para el informe). */
+export function parametrosLegibles(cfg, datosVivienda, amort, ccaaNombre) {
+  const p = [['Tipo de hipoteca', nombreTipo(cfg.tipo)], ['Capital', euro(cfg.capital)]];
+  if (cfg.tipo === 'fija') {
+    p.push(['TIN', pct(cfg.tinFija)], ['Plazo', `${num(cfg.anosFija)} años`]);
+  } else if (cfg.tipo === 'variable') {
+    p.push(['Diferencial', pct(cfg.diferencialVariable)], ['Euríbor', pct(cfg.euribor, 3)], ['Plazo', `${num(cfg.anosVariable)} años`]);
+  } else {
+    p.push(['Tramo fijo', `${num(cfg.anosMixtaFija)} años al ${pct(cfg.tinMixtaFija)}`],
+      ['Tramo variable', `${num(cfg.anosMixtaVariable)} años · dif. ${pct(cfg.diferencialMixtaVariable)} + Euríbor ${pct(cfg.euribor, 3)}`]);
+  }
+  if (cfg.promoActiva && cfg.tipo !== 'mixta') p.push(['Tipo de entrada', `${cfg.promoMeses} meses al ${pct(cfg.promoTin)}`]);
+  if (Array.isArray(cfg.euriborAnual) && cfg.euriborAnual.length) p.push(['Euríbor año a año', cfg.euriborAnual.map((v) => pct(v)).join(' → ')]);
+  if (cfg.comisionAperturaPct) p.push(['Comisión de apertura', pct(cfg.comisionAperturaPct)]);
+  if (cfg.gastosVinculadosAnuales) p.push(['Gastos vinculados', `${euro0(cfg.gastosVinculadosAnuales)}/año`]);
+  if (cfg.fechaFirma) p.push(['Fecha de firma', mesLargo(cfg.fechaFirma)]);
+  if (datosVivienda) p.push(['Vivienda', `${euro0(datosVivienda.valorInmueble)} · ${esc(ccaaNombre)} · ${datosVivienda.obraNueva ? 'obra nueva' : 'segunda mano'}${datosVivienda.viviendaHabitual ? ', habitual' : ''}`]);
+  if (amort) p.push(['Amortización anticipada', `${euro0(amort.importe)} ${amort.periodicidad === 'unica' ? `en el mes ${amort.mes}` : `${amort.periodicidad === 'mensual' ? 'al mes' : 'al año'} desde el mes ${amort.desde}`} · reducir ${amort.modo}`]);
+  return p;
+}
+
+/**
+ * Informe imprimible (se muestra solo al imprimir).
+ * @param {object} o  { titulo, subtitulo, parametros:[[k,v]], resultadosHTML, version }
+ */
+export function renderInforme(o) {
+  const fecha = new Date().toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' });
+  return `
+    <header class="inf-cab">
+      <div>
+        <h1>${esc(o.titulo)}</h1>
+        ${o.subtitulo ? `<p>${esc(o.subtitulo)}</p>` : ''}
+      </div>
+      <div class="inf-fecha">${esc(fecha)}</div>
+    </header>
+    <section class="inf-params">
+      <h2>Datos de la hipoteca</h2>
+      <table>${o.parametros.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`).join('')}</table>
+    </section>
+    <section class="inf-resultados">${o.resultadosHTML}</section>
+    <footer class="inf-pie">Calculadora de Hipoteca v${esc(o.version)} · Sistema francés de amortización. Cálculos orientativos: impuestos y TAE son estimaciones; consulta las condiciones oficiales de tu entidad.</footer>`;
+}
+
+// ----------------------------------------------------------------------------
+//  Novedades (changelog)
+// ----------------------------------------------------------------------------
+
+export function renderNovedades(cambios) {
+  return cambios.map((v) => `
+    <div class="cl-version">
+      <div class="cl-cab"><span class="cl-num">v${esc(v.version)}</span><span class="cl-fecha">${esc(v.fecha)}</span></div>
+      ${v.titulo ? `<div class="cl-titulo">${esc(v.titulo)}</div>` : ''}
+      <ul class="cl-lista">${v.cambios.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+    </div>`).join('');
+}
+
+export { num1 };

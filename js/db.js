@@ -12,10 +12,11 @@ const STORE_AJUSTES = 'ajustes';
 
 /** Ajustes por defecto de la aplicación. */
 export const AJUSTES_DEFAULT = {
-  tema: 'oscuro', // 'oscuro' | 'claro'
+  tema: 'auto', // 'auto' (sigue al sistema) | 'oscuro' | 'claro'
   acento: '#3d8bff', // color de acento configurable
   usarEuriborManual: false,
   euriborManual: null,
+  ordenGuardadas: 'reciente', // 'reciente' | 'coste' | 'cuota' | 'tae' | 'nombre'
   // Valores con los que se prerrellena el formulario al iniciar o pulsar «Nuevo».
   defaults: {
     capital: null,
@@ -171,7 +172,8 @@ export async function exportarTodo() {
 
 /**
  * Importa una lista de hipotecas como nuevos registros (sin sobrescribir las
- * existentes; se les asigna un id nuevo).
+ * existentes; se les asigna un id nuevo). La lista debe venir ya saneada
+ * (registro.js › sanearRegistro).
  * @param {Array} lista  Hipotecas a importar.
  * @returns {Promise<number>} Número de hipotecas importadas.
  */

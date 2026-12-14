@@ -6,9 +6,32 @@
 //  actualización de los recursos en los dispositivos.
 // ============================================================================
 
-export const VERSION = '1.3.0';
+export const VERSION = '2.0.0';
 
 export const CAMBIOS = [
+  {
+    version: '2.0.0',
+    fecha: '2026-12-14',
+    titulo: 'Herramientas nuevas, diseño renovado y aviso de actualización',
+    cambios: [
+      'Nueva pestaña Utilidades: «¿Cuánto me prestan?» (hipoteca y precio máximos según ingresos y ahorros), «Cambiar de hipoteca» (¿compensa la oferta con sus costes?) y «Amortizar o invertir» (con el IRPF del ahorro).',
+      'Hipoteca en curso: con la fecha de firma ves lo que debes hoy, el cuadro con fechas reales y la cuota estimada en tu próxima revisión del Euríbor.',
+      'Euríbor año a año: introduce tu propia previsión en variables y mixtas en vez de suponerlo constante.',
+      'Gráficos interactivos (toca para ver los valores): qué pagas cada año, evolución de la cuota, cuota según el Euríbor y cuotas por año en el comparador.',
+      'Informe del cálculo listo para imprimir o guardar como PDF.',
+      'Guardadas: banco y notas, duplicar, ordenar por coste, cuota o TAE, y progreso de las hipotecas en curso. El comparador se recalcula siempre con el motor actual.',
+      'Aviso «Nueva versión disponible · Recargar» cuando hay una actualización (sin perder lo que estabas escribiendo).',
+      'Diseño renovado: opciones activables en el formulario, barra de navegación flotante, tema que sigue al del sistema y sin parpadeo al abrir.',
+      'Corregido: al amortizar reduciendo plazo en una mixta o con tipo de entrada, el plazo volvía a alargarse al cambiar de tramo.',
+      'Corregido: un TIN o un Euríbor vacío se calculaba como 0 % sin avisar.',
+      'Corregido: el Euríbor del formulario no se actualizaba al llegar el último valor del BCE.',
+      'Corregido: la compra de vivienda de segunda mano ya no suma AJD (tributa solo por ITP).',
+      'Corregido: el IGIC de la vivienda nueva en Canarias pasa del 6,5 % al 7 % (tipo general vigente).',
+      'Corregido: con un Euríbor negativo el tipo aplicado ya no baja de 0 %.',
+      'Corregido: al actualizar una hipoteca guardada se proponía otro nombre y se renombraba sin querer.',
+      'Corregido: el service worker podía mezclar archivos de dos versiones tras actualizar.',
+    ],
+  },
   {
     version: '1.3.0',
     fecha: '2026-06-30',

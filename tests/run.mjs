@@ -7,5 +7,7 @@ await import('./impuestos.test.mjs');
 await import('./bonificacion.test.mjs');
 await import('./amortizacion.test.mjs');
 await import('./tae.test.mjs');
+await import('./motor2.test.mjs');
+await import('./finanzas.test.mjs');
 
 process.exit(resumen() > 0 ? 1 : 0);

@@ -3,6 +3,77 @@
 Todas las versiones notables de la **Calculadora de Hipoteca** se documentan aquí.
 El formato sigue, de forma aproximada, [Keep a Changelog](https://keepachangelog.com/es-ES/).
 
+## [2.0.0] — 2026-12-14
+
+### Añadido
+
+- **Pestaña Utilidades** con tres herramientas:
+  - **¿Cuánto me prestan?**: cuota máxima (ratio de endeudamiento), hipoteca máxima por ingresos
+    y precio máximo de vivienda según los ahorros (entrada + impuestos y gastos de la CCAA), con
+    qué te limita (ingresos o ahorros), aviso por edad y evaluación de una vivienda concreta.
+  - **Cambiar de hipoteca** (subrogación / cambio de banco): coste restante actual frente a la
+    oferta, costes del cambio, ahorro total, meses para recuperarlos y gráfico del ahorro acumulado.
+  - **Amortizar o invertir**: compara a igualdad de dinero mensual, con el IRPF del ahorro
+    (escala 2025 de territorio común) y la rentabilidad a partir de la que compensa invertir.
+  - Pueden rellenarse con una hipoteca guardada (con su situación de hoy si tiene fecha de firma).
+- **Hipoteca en curso**: con la fecha de firma, capital pendiente hoy, cuotas pagadas, intereses
+  pagados y restantes, fecha de fin, cuadro con fechas reales (y agrupado por años naturales) y
+  **cuota estimada en la próxima revisión** del Euríbor (anual o semestral) con el último valor.
+- **Euríbor año a año** en variable y mixta: trayectoria propia en vez de suponerlo constante; la
+  cuota se revisa cada año y el último valor se mantiene. Los escenarios desplazan la trayectoria.
+- **Gráficos interactivos** (toca o pasa el ratón para ver los valores): qué pagas cada año
+  (capital/intereses), evolución de la cuota, cuota según el Euríbor, capital pendiente con y sin
+  aportaciones y marca de «hoy», histórico del Euríbor y, en el comparador, coste total y cuota por
+  año de cada hipoteca. Paleta validada para daltonismo en tema claro y oscuro.
+- **Informe imprimible / PDF** del cálculo (impresión del navegador, sin librerías).
+- **Guardadas**: banco y notas, duplicar, ordenar (recientes, coste, cuota, TAE, nombre), progreso
+  de las hipotecas en curso, borrado con confirmación propia y «Guardar como hipoteca nueva».
+- **Aviso de nueva versión** («Nueva versión vX disponible · Recargar»), como en Inversion: el
+  service worker nuevo espera a que pulses Recargar; el formulario a medio rellenar se conserva y
+  tras actualizar se muestran las novedades.
+- Tema **Sistema** (sigue al del dispositivo) y sin parpadeo del tema al abrir.
+
+### Cambiado
+
+- **Diseño renovado**: formulario por bloques con opciones activables, tarjeta principal destacada,
+  cifras tabulares, barra de navegación flotante, modales como hoja inferior en móvil y avisos de
+  campos con error.
+- El **comparador y Guardadas se recalculan siempre** con el motor actual (ya no usan un resumen
+  congelado al guardar).
+- El CSV del cuadro incluye la fecha (con fecha de firma) y la aportación extra.
+- Imprimir con Ctrl+P desde Calcular saca el informe; desde otras vistas, la vista tal cual.
+- Al recargar (o al actualizar la versión) se vuelve a la misma vista y se conserva lo escrito
+  en Calcular y en las utilidades.
+
+### Interno
+
+- Batería de **pruebas de extremo a extremo** (`npm run test:e2e`) en un Chrome headless aislado:
+  primera instalación, migración desde la 1.x, aviso de versión, formulario, guardadas,
+  comparador, utilidades, historial e informe. Pruebas del motor ampliadas a 221 comprobaciones.
+
+### Corregido
+
+- Abrir una guardada cuya configuración no es válida dejaba en pantalla los resultados de la
+  anterior (y «Actualizar» podía guardarlos con el nombre de la otra). Ahora se retiran.
+- El aviso de versión nueva no recargaba si la app se había instalado en esa misma sesión, y
+  las demás pestañas recargaban sin conservar lo escrito.
+
+- Amortización anticipada en modo **reducir plazo** con mixta o tipo de entrada: al cambiar de
+  tramo la cuota se recalculaba sobre el plazo original y se perdía la reducción (0 meses
+  ahorrados). Ahora se usa el plazo ya acortado.
+- Un **TIN, diferencial o Euríbor vacío** se calculaba como 0 % sin avisar.
+- El **Euríbor del formulario** se quedaba con el valor de la caché aunque llegase uno nuevo del BCE.
+- **AJD**: ya no se suma en la compra de segunda mano (tributa solo por ITP; el AJD de la
+  compraventa solo aplica a obra nueva y el de la escritura de hipoteca lo paga el banco).
+- **IGIC** de la vivienda nueva en Canarias: 7 % (tipo general vigente) en vez de 6,5 %.
+- Con Euríbor negativo el **tipo aplicado** ya no baja de 0 % (no hay intereses negativos).
+- Al **actualizar** una guardada se proponía un nombre genérico y se renombraba sin querer.
+- Al quitar la última hipoteca del comparador se volvían a seleccionar dos solas.
+- Importar un JSON ya **valida y sanea** cada hipoteca (antes se insertaban campos sin escapar).
+- «6.4 años» con punto decimal en la amortización anticipada.
+- El **service worker** podía mezclar archivos de dos versiones (revalidaba en segundo plano dentro
+  de la caché vieja) y activaba versiones con la caché incompleta.
+
 ## [1.3.0] — 2026-06-30
 
 ### Añadido

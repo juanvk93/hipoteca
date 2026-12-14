@@ -139,6 +139,24 @@ export function calcularTAE(capital, comisionApertura, cuotas) {
 }
 
 /**
+ * Número de cuotas necesarias para saldar un capital con una cuota dada
+ * (inversa de la cuota francesa). Puede ser fraccionario.
+ * @param {number} capital  Capital pendiente.
+ * @param {number} tinAnual  TIN anual %.
+ * @param {number} cuota  Cuota mensual.
+ * @returns {number} Nº de cuotas (Infinity si la cuota no cubre los intereses).
+ */
+export function numeroCuotas(capital, tinAnual, cuota) {
+  if (capital <= 0) return 0;
+  if (cuota <= 0) return Infinity;
+  const i = tinAnual / 100 / 12;
+  if (i === 0) return capital / cuota;
+  const x = 1 - (capital * i) / cuota;
+  if (x <= 0) return Infinity;
+  return -Math.log(x) / Math.log(1 + i);
+}
+
+/**
  * TIE / tasa efectiva anual derivada directamente del TIN (sin comisiones).
  * @param {number} tinAnual  TIN anual %.
  * @returns {number} Tasa efectiva anual en %.
@@ -161,6 +179,41 @@ export function taeAtin(tae) {
 // ----------------------------------------------------------------------------
 
 /**
+ * Tipo aplicado en un periodo variable: diferencial + Euríbor, con suelo en 0 %.
+ * Un préstamo nunca genera intereses a favor del cliente, así que con un
+ * Euríbor muy negativo el tipo se queda en 0 % (y no en un valor negativo).
+ */
+export function tipoAplicado(diferencial, euribor) {
+  return Math.max(0, (diferencial || 0) + (euribor || 0));
+}
+
+/** Trayectoria del Euríbor año a año (cfg.euriborAnual) saneada, o []. */
+function trayectoriaEuribor(cfg) {
+  return Array.isArray(cfg.euriborAnual) ? cfg.euriborAnual.filter((v) => Number.isFinite(v)) : [];
+}
+
+/**
+ * Tramos del periodo variable. Con Euríbor constante es un solo tramo; con una
+ * trayectoria (`cfg.euriborAnual`, valores para el año 1, 2… del periodo
+ * variable) se parte en tramos anuales y el último valor se mantiene el resto
+ * del plazo. En cada tramo la cuota se recalcula (revisión anual).
+ */
+function tramosVariables(diferencial, cfg, meses) {
+  const tray = trayectoriaEuribor(cfg);
+  if (!tray.length) return [{ nombre: 'variable', tinAnual: tipoAplicado(diferencial, cfg.euribor), euribor: cfg.euribor, meses }];
+  const out = [];
+  let resto = meses;
+  for (let k = 0; resto > 0; k++) {
+    const ultimo = k >= tray.length - 1;
+    const m = ultimo ? resto : Math.min(12, resto);
+    const eur = tray[Math.min(k, tray.length - 1)];
+    out.push({ nombre: 'variable', tinAnual: tipoAplicado(diferencial, eur), euribor: eur, meses: m, anoVariable: k + 1 });
+    resto -= m;
+  }
+  return out;
+}
+
+/**
  * Normaliza la configuración y resuelve el tipo aplicado y los plazos en meses
  * para cada tipo de hipoteca. Devuelve una lista de tramos consecutivos.
  *
@@ -169,34 +222,30 @@ export function taeAtin(tae) {
  * En la fija es un TIN reducido de entrada; en la variable es el habitual
  * "primer periodo a tipo fijo" antes de pasar a Euríbor + diferencial.
  */
-function resolverTramos(cfg) {
+export function resolverTramos(cfg) {
   const tramos = [];
   const promoMeses = cfg.promoActiva ? Math.max(0, Math.round(cfg.promoMeses || 0)) : 0;
   const promoTin = cfg.promoTin || 0;
 
-  const conPromo = (totalMeses, tramoResto) => {
+  const conPromo = (totalMeses, tramosResto) => {
     // El tramo promocional solo se aplica si cabe dentro del plazo total.
     if (promoMeses > 0 && promoMeses < totalMeses) {
       tramos.push({ nombre: 'inicial', tinAnual: promoTin, meses: promoMeses });
-      tramos.push({ ...tramoResto, meses: totalMeses - promoMeses });
+      tramos.push(...tramosResto(totalMeses - promoMeses));
     } else {
-      tramos.push({ ...tramoResto, meses: totalMeses });
+      tramos.push(...tramosResto(totalMeses));
     }
   };
 
   if (cfg.tipo === 'fija') {
-    conPromo(Math.round(cfg.anosFija * 12), { nombre: 'fijo', tinAnual: cfg.tinFija });
+    conPromo(Math.round(cfg.anosFija * 12), (meses) => [{ nombre: 'fijo', tinAnual: cfg.tinFija, meses }]);
   } else if (cfg.tipo === 'variable') {
-    conPromo(Math.round(cfg.anosVariable * 12), { nombre: 'variable', tinAnual: cfg.diferencialVariable + cfg.euribor });
+    conPromo(Math.round(cfg.anosVariable * 12), (meses) => tramosVariables(cfg.diferencialVariable, cfg, meses));
   } else if (cfg.tipo === 'mixta') {
     tramos.push({ nombre: 'fijo', tinAnual: cfg.tinMixtaFija, meses: Math.round(cfg.anosMixtaFija * 12) });
-    tramos.push({
-      nombre: 'variable',
-      tinAnual: cfg.diferencialMixtaVariable + cfg.euribor,
-      meses: Math.round(cfg.anosMixtaVariable * 12),
-    });
+    tramos.push(...tramosVariables(cfg.diferencialMixtaVariable, cfg, Math.round(cfg.anosMixtaVariable * 12)));
   }
-  return tramos;
+  return tramos.filter((t) => t.meses > 0);
 }
 
 /**
@@ -254,6 +303,9 @@ export function calcularHipoteca(cfg) {
     detalleTramos.push({
       nombre: tramo.nombre,
       tinAnual: tramo.tinAnual,
+      anoVariable: tramo.anoVariable || null,
+      euribor: Number.isFinite(tramo.euribor) ? tramo.euribor : null,
+      mesInicio: mesCursor,
       meses: cuadro.filas.length,
       anos: cuadro.filas.length / 12,
       cuota,
@@ -393,10 +445,15 @@ export function deducirCosteProductos(cfg, taeObjetivo) {
  */
 export function calcularEscenarios(cfg, deltas = [-1, -0.5, 0, 0.5, 1, 2]) {
   if (cfg.tipo === 'fija') return null;
-  const base = cfg.euribor || 0;
+  const tray = trayectoriaEuribor(cfg);
+  // Con trayectoria, el Euríbor de referencia del escenario es el del año 1.
+  const base = tray.length ? tray[0] : (cfg.euribor || 0);
   return deltas.map((delta) => {
     const euriborEsc = base + delta;
-    const res = calcularHipoteca({ ...cfg, euribor: euriborEsc });
+    const cfgEsc = { ...cfg, euribor: euriborEsc };
+    // Con trayectoria año a año, el escenario desplaza toda la trayectoria.
+    if (tray.length) cfgEsc.euriborAnual = tray.map((v) => v + delta);
+    const res = calcularHipoteca(cfgEsc);
     // Para variable, la cuota relevante es la única; para mixta, la del tramo variable.
     const tramoVar = res.tramos.find((t) => t.nombre === 'variable');
     return {
@@ -407,6 +464,8 @@ export function calcularEscenarios(cfg, deltas = [-1, -0.5, 0, 0.5, 1, 2]) {
       totalIntereses: res.totalIntereses,
       importeTotal: res.importeTotal,
       importeFinal: res.importeFinal,
+      // Cuota del primer mes de cada año del préstamo (para el gráfico).
+      cuotasAnuales: res.filasAmortizacion.filter((f) => (f.mes - 1) % 12 === 0).map((f) => f.cuota),
     };
   });
 }
@@ -462,15 +521,19 @@ export function simularAmortizacionAnticipada(cfg, amort) {
   let totalExtra = 0;
   let totalComisiones = 0;
   let cuota = cuotaFrancesa(pendiente, tipoDeMes[1], mesesTotal);
+  // Último mes del préstamo en las condiciones vigentes. En modo 'plazo' cada
+  // aportación lo adelanta; en modo 'cuota' se mantiene el plazo original.
+  let mesFin = mesesTotal;
 
   const MAX = mesesTotal + 2;
   for (let m = 1; m <= MAX && pendiente > 0.005; m++) {
     const tin = tipoDeMes[Math.min(m, mesesTotal)];
     const iMes = tin / 100 / 12;
 
-    // Cambio de tramo: la cuota se recalcula por el nuevo tipo (plazo restante original).
+    // Cambio de tramo: la cuota se recalcula por el nuevo tipo sobre el plazo que
+    // quede EN ESE MOMENTO (el ya acortado si se redujo plazo), como hace el banco.
     if (inicios.has(m) && m > 1) {
-      const restantes = mesesTotal - (m - 1);
+      const restantes = mesFin - (m - 1);
       if (restantes > 0) cuota = cuotaFrancesa(pendiente, tin, restantes);
     }
 
@@ -488,10 +551,14 @@ export function simularAmortizacionAnticipada(cfg, amort) {
       pendiente -= extra;
       totalExtra += extra;
       totalComisiones += comision;
-      // Modo cuota: recalcular la cuota para el plazo restante original.
       if (modo === 'cuota') {
-        const restantes = mesesTotal - m;
+        // Modo cuota: recalcular la cuota para el plazo restante original.
+        const restantes = mesFin - m;
         if (restantes > 0 && pendiente > 0) cuota = cuotaFrancesa(pendiente, tin, restantes);
+      } else if (pendiente > 0) {
+        // Modo plazo: misma cuota; el préstamo termina antes.
+        const n = numeroCuotas(pendiente, tin, cuota);
+        if (Number.isFinite(n)) mesFin = Math.min(mesFin, m + Math.ceil(n - 1e-9));
       }
     }
 
@@ -514,6 +581,10 @@ export function simularAmortizacionAnticipada(cfg, amort) {
   const importeTotal = cfg.capital + totalIntereses;
   const importeFinal = importeTotal + comisionApertura + gastosVinculados + totalComisiones;
 
+  // Cuota "de régimen" tras la última aportación (la última fila puede ser una
+  // cuota residual más pequeña, que no es representativa).
+  const filaRegimen = filas.length > 1 ? filas[filas.length - 2] : filas[0];
+
   return {
     base,
     modo,
@@ -525,9 +596,159 @@ export function simularAmortizacionAnticipada(cfg, amort) {
     totalExtra,
     totalComisiones,
     ahorroIntereses: base.totalIntereses - totalIntereses,
+    // Ahorro neto: intereses + productos vinculados que ya no se pagan − comisiones.
+    ahorroNeto: base.importeFinal - importeFinal,
     importeTotal,
     importeFinal,
+    gastosVinculados,
     cuotaInicial: filas[0]?.cuota || 0,
-    cuotaFinal: filas[mesesReales - 1]?.cuota || 0,
+    cuotaFinal: filaRegimen?.cuota || 0,
+  };
+}
+
+// ----------------------------------------------------------------------------
+//  Hipoteca en curso: fechas, situación a hoy y próxima revisión
+// ----------------------------------------------------------------------------
+
+/** Convierte 'AAAA-MM' en { a, m } (m de 1 a 12), o null si no es válido. */
+export function parsearMes(s) {
+  const r = /^(\d{4})-(\d{2})$/.exec(String(s || ''));
+  if (!r) return null;
+  const a = Number(r[1]);
+  const m = Number(r[2]);
+  return m >= 1 && m <= 12 ? { a, m } : null;
+}
+
+/** Suma n meses a 'AAAA-MM' y devuelve 'AAAA-MM'. */
+export function sumarMeses(fecha, n) {
+  const p = parsearMes(fecha);
+  if (!p) return '';
+  const total = p.a * 12 + (p.m - 1) + n;
+  const a = Math.floor(total / 12);
+  const m = total - a * 12 + 1;
+  return `${a}-${String(m).padStart(2, '0')}`;
+}
+
+/** Meses transcurridos de `desde` a `hasta` (ambos 'AAAA-MM'). */
+export function mesesEntre(desde, hasta) {
+  const d = parsearMes(desde);
+  const h = parsearMes(hasta);
+  if (!d || !h) return 0;
+  return (h.a - d.a) * 12 + (h.m - d.m);
+}
+
+/** Mes actual como 'AAAA-MM'. */
+export function mesActual(fecha = new Date()) {
+  return `${fecha.getFullYear()}-${String(fecha.getMonth() + 1).padStart(2, '0')}`;
+}
+
+/**
+ * Agrupa el cuadro mensual por años naturales a partir de la fecha de firma.
+ * La primera cuota se paga el mes siguiente a la firma.
+ * @returns {Array} [{ ano: 2025, cuota, interes, amortizado, pendiente, meses }]
+ */
+export function agruparPorAnosNaturales(filas, fechaFirma) {
+  const p = parsearMes(fechaFirma);
+  if (!p) return agruparPorAnos(filas);
+  const mapa = new Map();
+  for (const f of filas) {
+    const ano = Number(sumarMeses(fechaFirma, f.mes).slice(0, 4));
+    if (!mapa.has(ano)) mapa.set(ano, { ano, cuota: 0, interes: 0, amortizado: 0, pendiente: 0, meses: 0 });
+    const a = mapa.get(ano);
+    a.cuota += f.cuota;
+    a.interes += f.interes;
+    a.amortizado += f.amortizado;
+    a.pendiente = f.pendiente;
+    a.meses++;
+  }
+  return [...mapa.values()];
+}
+
+/**
+ * Situación de una hipoteca en curso a una fecha dada.
+ * La cuota del mes `k` vence `k` meses después de la firma; se considera pagada
+ * si su mes es anterior o igual al mes de referencia.
+ *
+ * @param {Array} filas  Cuadro mensual (con o sin aportaciones extra).
+ * @param {number} capital  Capital inicial del préstamo.
+ * @param {string} fechaFirma  'AAAA-MM'.
+ * @param {string} [hoy]  'AAAA-MM' de referencia (por defecto, el mes actual).
+ */
+export function situacionEnCurso(filas, capital, fechaFirma, hoy = mesActual()) {
+  const total = filas.length;
+  const transcurridos = mesesEntre(fechaFirma, hoy);
+  const pagadas = Math.max(0, Math.min(total, transcurridos));
+  let interesesPagados = 0;
+  let capitalAmortizado = 0;
+  let pagado = 0;
+  for (let k = 0; k < pagadas; k++) {
+    interesesPagados += filas[k].interes;
+    capitalAmortizado += filas[k].amortizado;
+    pagado += filas[k].cuota + (filas[k].extra || 0);
+  }
+  const pendiente = pagadas > 0 ? filas[pagadas - 1].pendiente : capital;
+  const siguiente = filas[pagadas] || null;
+  let interesesRestantes = 0;
+  for (let k = pagadas; k < total; k++) interesesRestantes += filas[k].interes;
+  return {
+    hoy,
+    sinEmpezar: transcurridos < 1,
+    terminada: pagadas >= total,
+    pagadas,
+    restantes: total - pagadas,
+    pendiente,
+    capitalAmortizado,
+    interesesPagados,
+    interesesRestantes,
+    pagado,
+    porcentajeAmortizado: capital > 0 ? (capitalAmortizado * 100) / capital : 0,
+    cuotaSiguiente: siguiente ? siguiente.cuota : 0,
+    mesSiguiente: siguiente ? siguiente.mes : null,
+    fechaFin: sumarMeses(fechaFirma, total),
+  };
+}
+
+/**
+ * Próxima revisión del tipo de una hipoteca variable o mixta en curso.
+ * Las revisiones se producen al empezar el periodo variable y luego cada
+ * `revisionMeses`. Calcula la cuota que saldría aplicando `euriborNuevo` al
+ * capital pendiente y al plazo que quede en ese momento.
+ *
+ * @param {object} cfg  Configuración de la hipoteca.
+ * @param {Array} filas  Cuadro mensual vigente (con o sin aportaciones).
+ * @param {Array} tramos  Detalle de tramos de calcularHipoteca (mesInicio).
+ * @param {number} pagadas  Cuotas ya pagadas.
+ * @param {number} euriborNuevo  Euríbor a aplicar en la revisión.
+ * @param {number} [revisionMeses=12]  Periodicidad de revisión (6 o 12).
+ * @returns {object|null} null si es fija o no quedan revisiones.
+ */
+export function proximaRevision(cfg, filas, tramos, pagadas, euriborNuevo, revisionMeses = 12) {
+  if (cfg.tipo === 'fija' || !Number.isFinite(euriborNuevo)) return null;
+  const tramoVar = tramos.find((t) => t.nombre === 'variable');
+  if (!tramoVar) return null;
+  const inicio = tramoVar.mesInicio;
+  const periodo = revisionMeses === 6 ? 6 : 12;
+  const siguienteMes = pagadas + 1;
+  const k = Math.max(0, Math.ceil((siguienteMes - inicio) / periodo));
+  const mes = inicio + k * periodo;
+  if (mes > filas.length) return null;
+
+  const pendiente = mes > 1 ? filas[mes - 2].pendiente : cfg.capital;
+  const mesesRestantes = filas.length - (mes - 1);
+  const diferencial = cfg.tipo === 'mixta' ? cfg.diferencialMixtaVariable : cfg.diferencialVariable;
+  const tinNuevo = tipoAplicado(diferencial, euriborNuevo);
+  const cuotaNueva = cuotaFrancesa(pendiente, tinNuevo, mesesRestantes);
+  const cuotaActual = pagadas >= 1 ? filas[pagadas - 1].cuota : filas[0].cuota;
+  return {
+    mes,
+    esInicioVariable: mes === inicio,
+    pendiente,
+    mesesRestantes,
+    euriborNuevo,
+    tinNuevo,
+    cuotaNueva,
+    cuotaActual,
+    diferencia: cuotaNueva - cuotaActual,
+    cuotaPrevista: filas[mes - 1].cuota,
   };
 }

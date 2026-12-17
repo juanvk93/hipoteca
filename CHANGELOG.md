@@ -3,7 +3,34 @@
 Todas las versiones notables de la **Calculadora de Hipoteca** se documentan aquí.
 El formato sigue, de forma aproximada, [Keep a Changelog](https://keepachangelog.com/es-ES/).
 
-## [2.0.0] — 2026-12-17
+## [2.1.0] — 2026-12-17
+
+### Añadido
+
+- **Euríbor real en las revisiones pasadas** (hipoteca en curso, variable o mixta): serie mensual
+  completa del BCE (desde 1999, en caché), mes de referencia configurable (1, 2 o 3 meses antes de
+  la revisión) y TIN de la carta del banco para corregir cualquier revisión. Si el Euríbor de la
+  próxima revisión ya está publicado, se usa ese en vez del último.
+- **Varias amortizaciones anticipadas**, cada una con importe, periodicidad (única, mensual o
+  anual), fecha o mes, comisión y modo propio (reducir plazo o cuota).
+- **Impuestos revisados (diciembre de 2026)** con el texto consolidado de cada comunidad (BOE,
+  boletines autonómicos y normas forales): tipos reducidos por edad, familia numerosa,
+  monoparental, discapacidad, vivienda protegida y zona rural (con límites de precio), escalas
+  progresivas o de tipo único, bonificaciones, IGIC reducido en Canarias, IPSI en Ceuta y Melilla,
+  País Vasco por territorio (Álava, Bizkaia, Gipuzkoa), IVA del 4 % en vivienda protegida y aviso de
+  los cambios previstos para 2027. Lo que la app no puede comprobar (renta, superficie, primera
+  vivienda…) se muestra como requisito.
+- **Tasación** en los gastos de compra (350 € por defecto, editable).
+- **Comparador en euros de hoy**: valor actual de cuotas, productos y comisión con la inflación
+  elegida (2 % por defecto); se puede decidir la más barata por ese criterio o por el total pagado.
+- **Buscar y filtrar en Guardadas** (nombre, banco, notas, tipo, en curso).
+- **Notas editables** de una guardada desde el aviso «Editando…» (botón Notas), sin recalcular.
+
+### Interno
+
+- Pruebas E2E de Euríbor real, aportaciones, impuestos y filtros; más de 350 comprobaciones del motor.
+
+## [2.0.0] — 2026-12-14
 
 ### Añadido
 
@@ -19,31 +46,14 @@ El formato sigue, de forma aproximada, [Keep a Changelog](https://keepachangelog
 - **Hipoteca en curso**: con la fecha de firma, capital pendiente hoy, cuotas pagadas, intereses
   pagados y restantes, fecha de fin, cuadro con fechas reales (y agrupado por años naturales) y
   **cuota estimada en la próxima revisión** del Euríbor (anual o semestral) con el último valor.
-- **Euríbor real en las revisiones pasadas** (hipoteca en curso, variable o mixta): serie mensual
-  completa del BCE (desde 1999, en caché), mes de referencia configurable (1, 2 o 3 meses antes de
-  la revisión) y TIN de la carta del banco para corregir cualquier revisión. Si el Euríbor de la
-  próxima revisión ya está publicado, se usa ese en vez del último.
 - **Euríbor año a año** en variable y mixta: trayectoria propia en vez de suponerlo constante; la
   cuota se revisa cada año y el último valor se mantiene. Los escenarios desplazan la trayectoria.
-- **Varias amortizaciones anticipadas**, cada una con importe, periodicidad (única, mensual o
-  anual), fecha o mes, comisión y modo propio (reducir plazo o cuota).
-- **Impuestos revisados (diciembre de 2026)** con el texto consolidado de cada comunidad (BOE,
-  boletines autonómicos y normas forales): tipos reducidos por edad, familia numerosa,
-  monoparental, discapacidad, vivienda protegida y zona rural (con límites de precio), escalas
-  progresivas o de tipo único, bonificaciones, IGIC reducido en Canarias, IPSI en Ceuta y Melilla,
-  País Vasco por territorio (Álava, Bizkaia, Gipuzkoa), IVA del 4 % en vivienda protegida y aviso de
-  los cambios previstos para 2027. Lo que la app no puede comprobar (renta, superficie, primera
-  vivienda…) se muestra como requisito.
-- **Tasación** en los gastos de compra (350 € por defecto, editable).
-- **Comparador en euros de hoy**: valor actual de cuotas, productos y comisión con la inflación
-  elegida (2 % por defecto); se puede decidir la más barata por ese criterio o por el total pagado.
-- **Buscar y filtrar en Guardadas** (nombre, banco, notas, tipo, en curso).
 - **Gráficos interactivos** (toca o pasa el ratón para ver los valores): qué pagas cada año
   (capital/intereses), evolución de la cuota, cuota según el Euríbor, capital pendiente con y sin
   aportaciones y marca de «hoy», histórico del Euríbor y, en el comparador, coste total y cuota por
   año de cada hipoteca. Paleta validada para daltonismo en tema claro y oscuro.
 - **Informe imprimible / PDF** del cálculo (impresión del navegador, sin librerías).
-- **Guardadas**: banco y notas (editables desde el aviso «Editando…» sin recalcular), duplicar, ordenar (recientes, coste, cuota, TAE, nombre), progreso
+- **Guardadas**: banco y notas, duplicar, ordenar (recientes, coste, cuota, TAE, nombre), progreso
   de las hipotecas en curso, borrado con confirmación propia y «Guardar como hipoteca nueva».
 - **Aviso de nueva versión** («Nueva versión vX disponible · Recargar»), como en Inversion: el
   service worker nuevo espera a que pulses Recargar; el formulario a medio rellenar se conserva y
@@ -66,8 +76,7 @@ El formato sigue, de forma aproximada, [Keep a Changelog](https://keepachangelog
 
 - Batería de **pruebas de extremo a extremo** (`npm run test:e2e`) en un Chrome headless aislado:
   primera instalación, migración desde la 1.x, aviso de versión, formulario, guardadas,
-  comparador, utilidades, historial, informe, Euríbor real, aportaciones, impuestos y filtros.
-  Pruebas del motor ampliadas a más de 350 comprobaciones.
+  comparador, utilidades, historial e informe. Pruebas del motor ampliadas a 221 comprobaciones.
 
 ### Corregido
 

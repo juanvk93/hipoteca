@@ -6,26 +6,34 @@
 //  actualización de los recursos en los dispositivos.
 // ============================================================================
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 
 export const CAMBIOS = [
   {
-    version: '2.0.0',
+    version: '2.1.0',
     fecha: '2026-12-17',
-    titulo: 'Herramientas nuevas, impuestos revisados, diseño renovado y aviso de actualización',
+    titulo: 'Euríbor real, varias amortizaciones e impuestos revisados',
     cambios: [
-      'Nueva pestaña Utilidades: «¿Cuánto me prestan?» (hipoteca y precio máximos según ingresos y ahorros), «Cambiar de hipoteca» (¿compensa la oferta con sus costes?) y «Amortizar o invertir» (con el IRPF del ahorro).',
-      'Hipoteca en curso: con la fecha de firma ves lo que debes hoy, el cuadro con fechas reales y la cuota estimada en tu próxima revisión del Euríbor.',
       'Hipoteca en curso con el Euríbor real: cada revisión ya pasada usa la media mensual publicada por el BCE (desde 1999) del mes de referencia de tu escritura, y puedes corregirla con el TIN de la carta del banco.',
-      'Euríbor año a año: introduce tu propia previsión en variables y mixtas en vez de suponerlo constante.',
       'Varias amortizaciones anticipadas, cada una con su fecha (o mes), periodicidad y modo: reducir plazo o cuota.',
       'Impuestos revisados en diciembre de 2026 con la norma de cada comunidad: tipos reducidos por edad, familia numerosa o monoparental, discapacidad, vivienda protegida y zona rural; escalas por tramos; IPSI en Ceuta y Melilla; País Vasco por territorio; y aviso de los cambios previstos para 2027.',
       'La tasación entra en los gastos de compra (la paga el comprador).',
       'Comparador «en euros de hoy»: lo que vale hoy todo lo que pagarás, con la inflación que elijas, además del total pagado.',
       'Buscar y filtrar en Guardadas por nombre, banco, notas, tipo o hipotecas en curso.',
+      'Notas de una hipoteca guardada editables desde el aviso «Editando…» (botón Notas), sin tener que recalcularla.',
+    ],
+  },
+  {
+    version: '2.0.0',
+    fecha: '2026-12-14',
+    titulo: 'Herramientas nuevas, diseño renovado y aviso de actualización',
+    cambios: [
+      'Nueva pestaña Utilidades: «¿Cuánto me prestan?» (hipoteca y precio máximos según ingresos y ahorros), «Cambiar de hipoteca» (¿compensa la oferta con sus costes?) y «Amortizar o invertir» (con el IRPF del ahorro).',
+      'Hipoteca en curso: con la fecha de firma ves lo que debes hoy, el cuadro con fechas reales y la cuota estimada en tu próxima revisión del Euríbor.',
+      'Euríbor año a año: introduce tu propia previsión en variables y mixtas en vez de suponerlo constante.',
       'Gráficos interactivos (toca para ver los valores): qué pagas cada año, evolución de la cuota, cuota según el Euríbor y cuotas por año en el comparador.',
       'Informe del cálculo listo para imprimir o guardar como PDF.',
-      'Guardadas: banco y notas (editables desde el aviso «Editando…» sin tener que recalcular), duplicar, ordenar por coste, cuota o TAE, y progreso de las hipotecas en curso. El comparador se recalcula siempre con el motor actual.',
+      'Guardadas: banco y notas, duplicar, ordenar por coste, cuota o TAE, y progreso de las hipotecas en curso. El comparador se recalcula siempre con el motor actual.',
       'Aviso «Nueva versión disponible · Recargar» cuando hay una actualización (sin perder lo que estabas escribiendo).',
       'Diseño renovado: opciones activables en el formulario, barra de navegación flotante, tema que sigue al del sistema y sin parpadeo al abrir.',
       'Corregido: al amortizar reduciendo plazo en una mixta o con tipo de entrada, el plazo volvía a alargarse al cambiar de tramo.',

@@ -9,5 +9,6 @@ await import('./amortizacion.test.mjs');
 await import('./tae.test.mjs');
 await import('./motor2.test.mjs');
 await import('./finanzas.test.mjs');
+await import('./motor3.test.mjs');
 
 process.exit(resumen() > 0 ? 1 : 0);

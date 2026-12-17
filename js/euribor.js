@@ -109,6 +109,65 @@ export async function fetchHistoricoEuribor(meses = 24, timeoutMs = 8000) {
   }
 }
 
+// ----------------------------------------------------------------------------
+//  Serie histórica completa (para las revisiones reales de una hipoteca en curso)
+// ----------------------------------------------------------------------------
+
+const SERIE_KEY = 'euribor_serie_v1';
+const SERIE_DESDE = '1999-01';
+
+/** Serie cacheada: { ts, puntos: [{ periodo:'AAAA-MM', valor }] } o null. */
+export function leerSerieCache() {
+  try {
+    const d = JSON.parse(localStorage.getItem(SERIE_KEY) || 'null');
+    return d && Array.isArray(d.puntos) && d.puntos.length ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ¿Hay que volver a pedir la serie? Sí si no hay caché, o si le falta el mes
+ * anterior al actual (el BCE publica la media de un mes a primeros del
+ * siguiente) y hace más de 6 horas que se pidió.
+ */
+export function serieDesactualizada(cache, ahora = new Date()) {
+  if (!cache) return true;
+  const ult = cache.puntos[cache.puntos.length - 1]?.periodo || '';
+  const prev = new Date(ahora.getFullYear(), ahora.getMonth() - 1, 1);
+  const esperado = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+  return ult < esperado && ahora.getTime() - (cache.ts || 0) > 6 * 3600 * 1000;
+}
+
+/**
+ * Descarga la serie mensual completa del Euríbor 12 meses (desde 1999) y la
+ * guarda en caché. Devuelve los puntos ordenados por fecha.
+ */
+export async function fetchSerieEuribor(timeoutMs = 15000) {
+  const url =
+    'https://data-api.ecb.europa.eu/service/data/FM/M.U2.EUR.RT.MM.EURIBOR1YD_.HSTA' +
+    `?format=jsondata&startPeriod=${SERIE_DESDE}`;
+  const controller = new AbortController();
+  const t = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { signal: controller.signal, headers: { Accept: 'application/json' } });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const serie = data?.dataSets?.[0]?.series?.['0:0:0:0:0:0:0']?.observations;
+    const periodos = data?.structure?.dimensions?.observation?.[0]?.values || [];
+    if (!serie) throw new Error('Respuesta del BCE sin observaciones');
+    const puntos = Object.keys(serie)
+      .map((k) => ({ periodo: periodos[Number(k)]?.id || '', valor: serie[k]?.[0] }))
+      .filter((p) => typeof p.valor === 'number' && /^\d{4}-\d{2}$/.test(p.periodo))
+      .sort((a, b) => a.periodo.localeCompare(b.periodo));
+    if (!puntos.length) throw new Error('Serie vacía');
+    try { localStorage.setItem(SERIE_KEY, JSON.stringify({ ts: Date.now(), puntos })); } catch { /* sin espacio: se ignora */ }
+    return puntos;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /**
  * Resuelve el valor del Euríbor a aplicar según los ajustes del usuario.
  * Prioridad:

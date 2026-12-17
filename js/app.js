@@ -8,21 +8,24 @@
 import {
   calcularHipoteca, calcularEscenarios, calcularBonificacion, simularAmortizacionAnticipada,
   deducirCosteProductos, agruparPorAnos, agruparPorAnosNaturales, situacionEnCurso, proximaRevision,
-  mesActual, parsearMes,
+  mesActual, parsearMes, sumarMeses, mesesEntre, normalizarAportaciones, revisionesPasadas, tipoAplicado,
 } from './calculos.js';
 import { CCAA, CCAA_MADRID, getCCAA } from './impuestos.js';
-import { fetchEuriborBCE, fetchHistoricoEuribor, resolverEuribor, leerEuriborCache } from './euribor.js';
+import {
+  fetchEuriborBCE, fetchHistoricoEuribor, resolverEuribor, leerEuriborCache,
+  leerSerieCache, serieDesactualizada, fetchSerieEuribor,
+} from './euribor.js';
 import {
   AJUSTES_DEFAULT, cargarAjustes, guardarAjustes,
   guardarHipoteca, actualizarHipoteca, listarHipotecas, obtenerHipoteca, borrarHipoteca,
   solicitarPersistencia, infoAlmacenamiento, exportarTodo, importarHipotecas,
 } from './db.js';
-import { validarConfig, calcularRegistro, impuestosDe, sanearRegistro } from './registro.js';
+import { validarConfig, calcularRegistro, impuestosDe, sanearRegistro, costeEnEurosDeHoy, sanearComprador } from './registro.js';
 import {
   renderResultados, renderTarjetaGuardada, estadoVacio, renderPildoras, renderInforme,
   parametrosLegibles, renderNovedades, ICONOS,
 } from './ui.js';
-import { euro0, pct, num, esc, nombreTipo, mesLargo } from './formato.js';
+import { euro0, pct, num, esc, nombreTipo, mesLargo, mesMedio, mesCorto } from './formato.js';
 import { graficoComparadorCoste, graficoComparadorCuotas, graficoHistoricoEuribor } from './graficos.js';
 import {
   $, $$, leerNum, ponerValor, marcarError, toast, abrirModal, confirmar, activarGraficos, descargarArchivo,
@@ -54,6 +57,14 @@ const estado = {
   seleccionComparar: new Set(),
   comparadorIniciado: false,
   historicoEuribor: null,
+  serieEuribor: null,     // Map 'AAAA-MM' → Euríbor medio del mes (BCE, desde 1999)
+  seriePuntos: null,
+  serieCargando: null,    // promesa de la descarga en curso
+  tinRevisiones: {},      // 'AAAA-MM' de la revisión → TIN de la carta del banco
+  euriborGuardado: {},    // 'AAAA-MM' de referencia → Euríbor guardado (sin conexión)
+  revisionesAbiertas: false,
+  aportaciones: [],       // aportaciones extra tal como están en el formulario
+  filtroGuardadas: { texto: '', tipo: 'todas' },
 };
 
 // ---------------------------------------------------------------------------
@@ -225,9 +236,43 @@ async function inicializarEuribor() {
   }
 }
 
+function fijarSerie(puntos) {
+  estado.seriePuntos = puntos;
+  estado.serieEuribor = new Map(puntos.map((p) => [p.periodo, p.valor]));
+}
+
+/**
+ * Asegura la serie histórica del Euríbor (para las revisiones reales). Usa la
+ * caché y solo la descarga si falta o está desactualizada (o si se fuerza).
+ * Al llegar datos nuevos repinta las revisiones y, si hay un cálculo que las
+ * usa, lo rehace.
+ */
+function asegurarSerie(forzar = false) {
+  if (estado.serieCargando) return estado.serieCargando;
+  const cache = leerSerieCache();
+  if (cache && !estado.serieEuribor) fijarSerie(cache.puntos);
+  if (!forzar && !serieDesactualizada(cache)) return Promise.resolve(true);
+  estado.serieCargando = fetchSerieEuribor()
+    .then((puntos) => {
+      fijarSerie(puntos);
+      pintarRevisiones();
+      if (estado.ultimoResultado?.cfg.euriborReal) {
+        const { cfg, error } = leerFormulario();
+        if (!error && !validarConfig(cfg)) calcularYMostrar({ desplazar: false });
+      }
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => { estado.serieCargando = null; pintarRevisiones(); });
+  return estado.serieCargando;
+}
+
 async function cargarGraficoEuribor(forzar = false) {
   const cont = $('#graficoEuribor');
   if (!cont) return;
+  if (!forzar && !estado.historicoEuribor && estado.seriePuntos?.length >= 36) {
+    estado.historicoEuribor = estado.seriePuntos.slice(-36);
+  }
   if (estado.historicoEuribor && !forzar) {
     cont.innerHTML = graficoHistoricoEuribor(estado.historicoEuribor);
     activarGraficos(cont);
@@ -260,6 +305,7 @@ function cambiarTipo(tipo) {
   $('#promoTitulo').textContent = tipo === 'variable' ? 'Primer periodo a tipo fijo' : 'Tipo de entrada';
   $('#promoDesc').textContent = tipo === 'variable' ? 'Meses a TIN fijo antes de pasar a Euríbor + diferencial' : 'TIN reducido los primeros meses';
   actualizarPistaEuribor();
+  pintarRevisiones();
 }
 
 /** Muestra u oculta el cuerpo de cada opción según su interruptor. */
@@ -277,8 +323,206 @@ function activarSegmentado(contenedor, atributo, valor) {
   $$('.seg', contenedor).forEach((s) => s.classList.toggle('activa', s.dataset[atributo] === String(valor)));
 }
 
-function actualizarLabelMes(period) {
-  $('#amortMesLabel').textContent = period === 'unica' ? 'Mes de la aportación' : 'A partir del mes';
+// ---------------------------------------------------------------------------
+//  Hipoteca en curso: revisiones ya producidas (Euríbor real del BCE)
+// ---------------------------------------------------------------------------
+const CHEVRON = '<svg class="chevron" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 10l4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+/** Fecha de firma si «Hipoteca en curso» está activa y es válida; si no, null. */
+function firmaActiva() {
+  const f = $('#fechaFirma').value;
+  return $('#cursoActiva').checked && parsearMes(f) ? f : null;
+}
+
+/** ¿Usa el formulario el Euríbor real en las revisiones pasadas? */
+function usaEuriborReal() {
+  return estado.tipo !== 'fija' && !!firmaActiva() && $('#euriborRealActiva').checked;
+}
+
+/**
+ * Revisiones ya producidas según el formulario, con su Euríbor de referencia
+ * (BCE, o el guardado si no hay conexión) y el TIN corregido a mano.
+ * Devuelve null si no aplica.
+ */
+function datosRevisiones() {
+  if (!usaEuriborReal()) return null;
+  const tipo = estado.tipo;
+  const cfg = {
+    tipo,
+    fechaFirma: firmaActiva(),
+    revisionMeses: Number($('#segRevision .seg.activa')?.dataset.revision || 12),
+    anosVariable: leerNum('anosVariable'),
+    anosMixtaFija: leerNum('anosMixtaFija'),
+    anosMixtaVariable: leerNum('anosMixtaVariable'),
+    promoActiva: tipo === 'variable' && $('#promoActiva').checked,
+    promoMeses: leerNum('promoMeses'),
+  };
+  const desfase = Number($('#desfaseEuribor').value) || 2;
+  const dif = leerNum(tipo === 'mixta' ? 'diferencialMixtaVariable' : 'diferencialVariable');
+  return revisionesPasadas(cfg, mesActual(), desfase).map((r) => {
+    const bce = estado.serieEuribor?.get(r.referencia);
+    const guardado = estado.euriborGuardado[r.referencia];
+    const euribor = Number.isFinite(bce) ? bce : (Number.isFinite(guardado) ? guardado : null);
+    const tin = estado.tinRevisiones[r.fecha];
+    return {
+      ...r,
+      euribor,
+      origen: Number.isFinite(bce) ? 'bce' : (euribor != null ? 'guardado' : null),
+      tin: Number.isFinite(tin) ? tin : null,
+      tinCalculado: euribor != null && dif != null ? tipoAplicado(dif, euribor) : null,
+    };
+  });
+}
+
+const fmtTin = (v) => v.toFixed(2).replace('.', ',');
+
+function pintarRevisiones() {
+  const bloque = $('#bloqueRevisiones');
+  const cont = $('#listaRevisiones');
+  if (!bloque || !cont) return;
+  bloque.hidden = !$('#euriborRealActiva').checked;
+  // Primero la serie (de la caché, al momento; del BCE, en segundo plano).
+  if (usaEuriborReal() && !estado.serieEuribor && !estado.serieCargando) asegurarSerie();
+  const revs = datosRevisiones();
+  if (!revs) { cont.innerHTML = ''; return; }
+  if (!revs.length) {
+    cont.innerHTML = '<p class="nota">Todavía no ha habido ninguna revisión del tipo variable.</p>';
+    return;
+  }
+  const faltan = revs.filter((r) => r.euribor == null && r.tin == null).length;
+  const manuales = revs.filter((r) => r.tin != null).length;
+  const guardados = revs.filter((r) => r.origen === 'guardado').length;
+  const estadoSerie = estado.serieCargando ? 'Cargando el histórico del BCE…'
+    : faltan ? `${faltan} sin dato: se usa el Euríbor actual`
+      : guardados ? 'Euríbor guardado (sin conexión con el BCE)' : 'Euríbor del BCE';
+  const filas = revs.map((r) => {
+    const sub = r.euribor != null
+      ? `Euríbor ${mesCorto(r.referencia)}: ${pct(r.euribor, 3)}`
+      : '<span class="rev-falta">Sin dato del BCE</span>';
+    return `
+      <div class="rev-fila">
+        <div class="rev-txt"><strong>${mesMedio(r.fecha)}</strong><small>${sub}</small></div>
+        <div class="input-sufijo rev-input ${r.tin != null ? 'manual' : ''}">
+          <input id="rev${r.k}" data-fecha="${r.fecha}" type="number" inputmode="decimal" step="0.01" min="0"
+            aria-label="TIN aplicado en la revisión de ${mesLargo(r.fecha)}"
+            placeholder="${r.tinCalculado != null ? fmtTin(r.tinCalculado) : 'TIN'}" value="${r.tin != null ? String(r.tin) : ''}" />
+          <span class="sufijo">%</span>
+        </div>
+      </div>`;
+  }).join('');
+  cont.innerHTML = `
+    <details class="revisiones" ${estado.revisionesAbiertas ? 'open' : ''}>
+      <summary><span>${revs.length} ${revs.length === 1 ? 'revisión pasada' : 'revisiones pasadas'}<small>${estadoSerie}${manuales ? ` · ${manuales} con TIN de tu carta` : ''}</small></span>${CHEVRON}</summary>
+      <div class="revisiones-cuerpo">
+        ${filas}
+        <div class="rev-pie"><span>A la derecha, el TIN aplicado: déjalo vacío para usar diferencial + Euríbor o escribe el de tu carta.</span>
+          <button type="button" class="btn-enlace" id="btnSerieBCE">Actualizar del BCE</button></div>
+      </div>
+    </details>`;
+  const det = $('details', cont);
+  det.addEventListener('toggle', () => { estado.revisionesAbiertas = det.open; });
+  $$('input', cont).forEach((inp) => inp.addEventListener('input', () => {
+    const v = parseFloat(inp.value);
+    if (Number.isFinite(v)) estado.tinRevisiones[inp.dataset.fecha] = v;
+    else delete estado.tinRevisiones[inp.dataset.fecha];
+    inp.parentElement.classList.toggle('manual', Number.isFinite(v));
+  }));
+  $('#btnSerieBCE', cont).addEventListener('click', async () => {
+    const descarga = asegurarSerie(true);
+    pintarRevisiones(); // «Cargando…»
+    const ok = await descarga;
+    toast(ok ? 'Histórico del Euríbor actualizado' : 'No se pudo conectar con el BCE');
+  });
+}
+
+let repintadoPendiente = false;
+function pintarRevisionesDiferido() {
+  if (repintadoPendiente) return;
+  repintadoPendiente = true;
+  requestAnimationFrame(() => { repintadoPendiente = false; pintarRevisiones(); });
+}
+
+// ---------------------------------------------------------------------------
+//  Amortización anticipada: lista de aportaciones
+// ---------------------------------------------------------------------------
+const nuevaAportacion = () => ({ importe: null, periodicidad: 'unica', modo: 'plazo', comisionPct: null, cuandoMes: null, cuandoFecha: null });
+
+/** Aportación guardada (motor) → estado del formulario. */
+function aportacionAFormulario(a) {
+  return {
+    importe: a.importe,
+    periodicidad: a.periodicidad,
+    modo: a.modo,
+    comisionPct: a.comisionPct || null,
+    cuandoMes: a.periodicidad === 'unica' ? a.mes : a.desde,
+    cuandoFecha: a.fecha || null,
+  };
+}
+
+const PERIODICIDADES = [['unica', 'Única'], ['mensual', 'Mensual'], ['anual', 'Anual']];
+const MODOS = [['plazo', 'Plazo'], ['cuota', 'Cuota']];
+
+function pintarAportaciones() {
+  const cont = $('#listaAportaciones');
+  if (!cont) return;
+  if (!estado.aportaciones.length) estado.aportaciones = [nuevaAportacion()];
+  const firma = firmaActiva();
+  const n = estado.aportaciones.length;
+  // Con fecha de firma se trabaja con fechas: se rellenan las que solo tenían mes.
+  if (firma) {
+    estado.aportaciones.forEach((a) => {
+      if (!a.cuandoFecha && a.cuandoMes >= 1) a.cuandoFecha = sumarMeses(firma, a.cuandoMes);
+    });
+  }
+  const seg = (attr, opciones, valor) => `
+    <div class="segmented compacto ancho" data-seg="${attr}">
+      ${opciones.map(([v, t]) => `<button type="button" class="seg ${v === valor ? 'activa' : ''}" data-valor="${v}">${t}</button>`).join('')}
+    </div>`;
+  cont.innerHTML = estado.aportaciones.map((a, i) => {
+    const unica = a.periodicidad === 'unica';
+    const etqCuando = firma ? (unica ? 'Fecha' : 'Desde') : (unica ? 'Mes de la aportación' : 'A partir del mes');
+    const cuando = firma
+      ? `<input id="apCuando${i}" data-campo="cuandoFecha" class="input-simple" type="month" placeholder="AAAA-MM" value="${esc(a.cuandoFecha || '')}" />`
+      : `<div class="input-sufijo"><input id="apCuando${i}" data-campo="cuandoMes" type="number" inputmode="numeric" min="1" step="1" placeholder="${unica ? 12 : 1}" value="${a.cuandoMes ?? ''}" /><span class="sufijo">mes</span></div>`;
+    return `
+      <div class="aportacion" data-i="${i}">
+        <div class="aportacion-cab"><strong>${n > 1 ? `Aportación ${i + 1}` : 'Aportación'}</strong>
+          ${n > 1 ? `<button type="button" class="btn-mini btn-quitar" data-quitar="${i}" aria-label="Quitar la aportación ${i + 1}">Quitar</button>` : ''}</div>
+        <div class="campo">
+          <label for="apImporte${i}">${unica ? 'Importe' : 'Importe de cada aportación'}</label>
+          <div class="input-sufijo"><input id="apImporte${i}" data-campo="importe" type="number" inputmode="decimal" min="0" step="500" placeholder="10000" value="${a.importe ?? ''}" /><span class="sufijo">€</span></div>
+        </div>
+        <div class="campo"><label>Periodicidad</label>${seg('periodicidad', PERIODICIDADES, a.periodicidad)}</div>
+        <div class="fila ${firma ? 'fila-fecha' : ''}">
+          <div class="campo"><label for="apCuando${i}">${etqCuando}</label>${cuando}</div>
+          <div class="campo">
+            <label for="apComision${i}">Comisión</label>
+            <div class="input-sufijo"><input id="apComision${i}" data-campo="comisionPct" type="number" inputmode="decimal" min="0" step="0.05" placeholder="0" value="${a.comisionPct ?? ''}" /><span class="sufijo">%</span></div>
+          </div>
+        </div>
+        <div class="campo"><label>¿Qué reducir?</label>${seg('modo', MODOS, a.modo)}</div>
+      </div>`;
+  }).join('');
+
+  $$('.aportacion', cont).forEach((card) => {
+    const a = estado.aportaciones[Number(card.dataset.i)];
+    $$('input[data-campo]', card).forEach((inp) => inp.addEventListener('input', () => {
+      const campo = inp.dataset.campo;
+      if (campo === 'cuandoFecha') a.cuandoFecha = inp.value || null;
+      else {
+        const v = parseFloat(inp.value);
+        a[campo] = Number.isFinite(v) ? v : null;
+      }
+    }));
+    $$('[data-seg] .seg', card).forEach((b) => b.addEventListener('click', () => {
+      a[b.closest('[data-seg]').dataset.seg] = b.dataset.valor;
+      pintarAportaciones();
+    }));
+    $('[data-quitar]', card)?.addEventListener('click', () => {
+      estado.aportaciones.splice(Number(card.dataset.i), 1);
+      pintarAportaciones();
+    });
+  });
 }
 
 function pintarTrayectoria() {
@@ -314,8 +558,13 @@ const CAMPO_A_ID = {
   taeObjetivo: 'taeObjetivo', bonifIncremento: 'bonifIncremento',
 };
 
-function idDeCampo(campo) {
+function idDeCampo(campo, err = {}) {
   if (campo === 'euribor') return estado.tipo === 'mixta' ? 'euriborMixta' : 'euriborVariable';
+  if (campo === 'revisiones') {
+    estado.revisionesAbiertas = true;
+    $('#listaRevisiones details')?.setAttribute('open', '');
+    return `rev${err.indice ?? 0}`;
+  }
   if (campo === 'euriborAnual') {
     const i = estado.trayectoria.findIndex((v) => v == null);
     return `tray${Math.max(0, i)}`;
@@ -359,7 +608,15 @@ function leerFormulario() {
     const fecha = $('#fechaFirma').value;
     if (fecha) cfg.fechaFirma = fecha;
     else error = { id: 'fechaFirma', msg: 'Indica el mes de la firma.' };
-    if (tipo !== 'fija') cfg.revisionMeses = Number($('#segRevision .seg.activa')?.dataset.revision || 12);
+    if (tipo !== 'fija') {
+      cfg.revisionMeses = Number($('#segRevision .seg.activa')?.dataset.revision || 12);
+      const revs = datosRevisiones();
+      if (revs) {
+        cfg.euriborReal = true;
+        cfg.desfaseEuribor = Number($('#desfaseEuribor').value) || 2;
+        if (revs.length) cfg.revisiones = revs.map((r) => ({ fecha: r.fecha, referencia: r.referencia, euribor: r.euribor, tin: r.tin }));
+      }
+    }
   }
   if ($('#bonifActiva').checked) {
     cfg.bonifActiva = true;
@@ -381,22 +638,41 @@ function leerFormulario() {
         obraNueva: $('#obraNueva').checked,
         viviendaHabitual: $('#viviendaHabitual').checked,
       };
+      const tasacion = leerNum('tasacion');
+      if (tasacion != null && tasacion >= 0) datosVivienda.tasacion = tasacion;
+      const comprador = sanearComprador({
+        edad: leerNum('compEdad'),
+        discapacidad: Number($('#compDiscapacidad').value) || 0,
+        familiaNumerosa: $('#compFamiliaNumerosa').checked,
+        monoparental: $('#compMonoparental').checked,
+        viviendaProtegida: $('#compProtegida').checked,
+        rural: $('#compRural').checked,
+      });
+      if (comprador) datosVivienda.comprador = comprador;
     }
   }
 
   let amort = null;
   if ($('#amortActiva').checked) {
-    const periodicidad = $('#amortPeriodicidad .seg.activa')?.dataset.period || 'unica';
-    const importe = leerNum('amortImporte');
-    if (!(importe > 0)) error = error || { id: 'amortImporte', msg: 'Introduce el importe de la aportación.' };
-    amort = {
-      importe: importe || 0,
-      periodicidad,
-      modo: $('#amortModo .seg.activa')?.dataset.modo || 'plazo',
-      comisionPct: leerNum('amortComision') ?? 0,
-    };
-    const mesVal = leerNum('amortMes') || (periodicidad === 'unica' ? 12 : 1);
-    if (periodicidad === 'unica') amort.mes = Math.round(mesVal); else amort.desde = Math.round(mesVal);
+    const firma = firmaActiva();
+    amort = [];
+    estado.aportaciones.forEach((a, i) => {
+      const nombre = estado.aportaciones.length > 1 ? `la aportación ${i + 1}` : 'la aportación';
+      if (!(a.importe > 0)) { error = error || { id: `apImporte${i}`, msg: `Introduce el importe de ${nombre}.` }; return; }
+      let mes = a.cuandoMes;
+      let fecha = null;
+      if (firma) {
+        if (!parsearMes(a.cuandoFecha)) { error = error || { id: `apCuando${i}`, msg: `Indica la fecha de ${nombre} (AAAA-MM).` }; return; }
+        fecha = a.cuandoFecha;
+        mes = mesesEntre(firma, fecha);
+        if (mes < 1) { error = error || { id: `apCuando${i}`, msg: `La fecha de ${nombre} es anterior a la primera cuota.` }; return; }
+      }
+      if (!(mes >= 1)) mes = a.periodicidad === 'unica' ? 12 : 1;
+      const x = { importe: a.importe, periodicidad: a.periodicidad, modo: a.modo, comisionPct: a.comisionPct ?? 0 };
+      if (a.periodicidad === 'unica') x.mes = Math.round(mes); else x.desde = Math.round(mes);
+      if (fecha) x.fecha = fecha;
+      amort.push(x);
+    });
   }
 
   return { cfg, datosVivienda, amort, error };
@@ -426,21 +702,24 @@ function calcularYMostrar({ desplazar = true } = {}) {
   const errCfg = validarConfig(cfg);
   if (errCfg || error) {
     limpiarResultados();
-    mostrarError(errCfg ? { id: idDeCampo(errCfg.campo), msg: errCfg.msg } : error);
+    mostrarError(errCfg ? { id: idDeCampo(errCfg.campo, errCfg), msg: errCfg.msg } : error);
     return;
   }
 
   const res = calcularHipoteca(cfg);
-  if (amort && amort.periodicidad === 'unica' && amort.mes > res.mesesTotal) {
+  const fueraDePlazo = (amort || []).findIndex((a) => (a.periodicidad === 'unica' ? a.mes : a.desde) > res.mesesTotal);
+  if (fueraDePlazo >= 0) {
     limpiarResultados();
-    mostrarError({ id: 'amortMes', msg: `El mes de la aportación no puede pasar de ${res.mesesTotal}.` });
+    const a = amort[fueraDePlazo];
+    const limite = cfg.fechaFirma ? mesLargo(sumarMeses(cfg.fechaFirma, res.mesesTotal)) : `el mes ${res.mesesTotal}`;
+    mostrarError({ id: `apCuando${fueraDePlazo}`, msg: `${a.periodicidad === 'unica' ? 'La aportación' : 'El inicio de las aportaciones'} no puede ser después de ${limite}.` });
     return;
   }
 
   const escenarios = calcularEscenarios(cfg);
   const imp = impuestosDe(cfg, datosVivienda, res.comisionApertura);
   const bonificacion = cfg.bonifActiva ? calcularBonificacion(cfg) : null;
-  const amortizacion = amort ? simularAmortizacionAnticipada(cfg, amort) : null;
+  const amortizacion = amort && amort.length ? simularAmortizacionAnticipada(cfg, amort) : null;
   const costeProductos = cfg.taeActiva ? deducirCosteProductos(cfg, cfg.taeObjetivo) : null;
 
   const filas = amortizacion ? amortizacion.filas : res.filasAmortizacion;
@@ -451,13 +730,24 @@ function calcularYMostrar({ desplazar = true } = {}) {
   let enCurso = null;
   if (cfg.fechaFirma && parsearMes(cfg.fechaFirma)) {
     const situacion = situacionEnCurso(filas, cfg.capital, cfg.fechaFirma, mesActual());
-    const revision = !situacion.sinEmpezar && !situacion.terminada && estado.euribor != null
+    let revision = !situacion.sinEmpezar && !situacion.terminada && estado.euribor != null
       ? proximaRevision(cfg, filas, res.tramos, situacion.pagadas, estado.euribor, cfg.revisionMeses)
       : null;
+    // Si el Euríbor de referencia de esa revisión ya está publicado, se usa ese.
+    if (revision && cfg.euriborReal) {
+      const referencia = sumarMeses(sumarMeses(cfg.fechaFirma, revision.mes - 1), -(cfg.desfaseEuribor || 2));
+      const valor = estado.serieEuribor?.get(referencia);
+      if (Number.isFinite(valor)) {
+        revision = { ...proximaRevision(cfg, filas, res.tramos, situacion.pagadas, valor, cfg.revisionMeses), referencia };
+      }
+    }
     enCurso = { situacion, revision };
   }
 
-  estado.ultimoResultado = { cfg, res, imp, escenarios, bonificacion, amortizacion, costeProductos, enCurso, anual, anualBase, datosVivienda, amort };
+  const inflacion = estado.ajustes.inflacion ?? AJUSTES_DEFAULT.inflacion;
+  const enEurosDeHoy = { inflacion, valor: costeEnEurosDeHoy({ res, resumen: { gastosVinculados: res.gastosVinculados } }, inflacion) };
+
+  estado.ultimoResultado = { cfg, res, imp, escenarios, bonificacion, amortizacion, costeProductos, enCurso, anual, anualBase, datosVivienda, amort, enEurosDeHoy };
   pintarResultados({ desplazar });
 }
 
@@ -528,11 +818,12 @@ function nuevoCalculo() {
   $('#resultados').innerHTML = '';
   estado.trayectoria = [];
   pintarTrayectoria();
-  cambiarTipo('fija');
-  activarSegmentado($('#amortPeriodicidad'), 'period', 'unica');
-  activarSegmentado($('#amortModo'), 'modo', 'plazo');
+  estado.tinRevisiones = {};
+  estado.euriborGuardado = {};
+  estado.aportaciones = [nuevaAportacion()];
   activarSegmentado($('#segRevision'), 'revision', 12);
-  actualizarLabelMes('unica');
+  cambiarTipo('fija');
+  pintarAportaciones();
   aplicarDefaults();
   sincronizarOpciones();
   prellenarEuriborEnFormulario();
@@ -649,6 +940,27 @@ function actualizarBannerEdicion() {
   if (estado.editando) {
     $('#bannerEdicionNombre').textContent = estado.editando.nombre;
   }
+  const notas = $('#bannerEdicionNotas');
+  notas.textContent = estado.editando?.notas || '';
+  notas.hidden = !estado.editando?.notas;
+}
+
+/** Edita nombre, banco y notas de la guardada abierta sin tocar su configuración. */
+async function editarNotasGuardada() {
+  const e = estado.editando;
+  if (!e) return;
+  const datos = await pedirDatosGuardado('Notas de la hipoteca', e, 'Guardar');
+  if (!datos) return;
+  try {
+    const h = await obtenerHipoteca(e.id);
+    if (!h) { toast('Esta hipoteca ya no existe'); return; }
+    await actualizarHipoteca({ ...h, ...datos });
+    estado.editando = { ...e, ...datos };
+    actualizarBannerEdicion();
+    toast('Notas guardadas');
+  } catch {
+    toast('No se pudieron guardar las notas');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +999,16 @@ function aplicarConfigAlFormulario(cfg, datosVivienda, amort) {
   $('#cursoActiva').checked = !!cfg.fechaFirma;
   $('#fechaFirma').value = cfg.fechaFirma || '';
   activarSegmentado($('#segRevision'), 'revision', cfg.revisionMeses === 6 ? 6 : 12);
+  // Las guardadas en curso de antes de esta opción siguen como estaban (sin Euríbor real).
+  $('#euriborRealActiva').checked = cfg.fechaFirma ? !!cfg.euriborReal : true;
+  $('#desfaseEuribor').value = String([1, 2, 3].includes(cfg.desfaseEuribor) ? cfg.desfaseEuribor : 2);
+  estado.tinRevisiones = {};
+  estado.euriborGuardado = {};
+  (Array.isArray(cfg.revisiones) ? cfg.revisiones : []).forEach((r) => {
+    if (!r) return;
+    if (Number.isFinite(r.tin) && r.fecha) estado.tinRevisiones[r.fecha] = r.tin;
+    if (Number.isFinite(r.euribor) && r.referencia) estado.euriborGuardado[r.referencia] = r.euribor;
+  });
 
   $('#viviendaActiva').checked = !!datosVivienda;
   if (datosVivienda) {
@@ -694,6 +1016,15 @@ function aplicarConfigAlFormulario(cfg, datosVivienda, amort) {
     $('#ccaa').value = String(datosVivienda.ccaaId);
     $('#obraNueva').checked = !!datosVivienda.obraNueva;
     $('#viviendaHabitual').checked = !!datosVivienda.viviendaHabitual;
+    ponerValor('tasacion', datosVivienda.tasacion ?? '');
+    const c = datosVivienda.comprador || {};
+    ponerValor('compEdad', c.edad ?? '');
+    $('#compDiscapacidad').value = c.discapacidad >= 65 ? '65' : (c.discapacidad >= 33 ? '33' : '0');
+    $('#compFamiliaNumerosa').checked = !!c.familiaNumerosa;
+    $('#compMonoparental').checked = !!c.monoparental;
+    $('#compProtegida').checked = !!c.viviendaProtegida;
+    $('#compRural').checked = !!c.rural;
+    $('#bloqueComprador').open = !!datosVivienda.comprador;
   }
 
   $('#bonifActiva').checked = !!cfg.bonifActiva;
@@ -701,17 +1032,14 @@ function aplicarConfigAlFormulario(cfg, datosVivienda, amort) {
   $('#taeActiva').checked = !!cfg.taeActiva;
   ponerValor('taeObjetivo', cfg.taeActiva ? cfg.taeObjetivo : '');
 
-  $('#amortActiva').checked = !!amort;
-  const period = amort?.periodicidad || 'unica';
-  ponerValor('amortImporte', amort ? amort.importe : '');
-  ponerValor('amortComision', amort && amort.comisionPct ? amort.comisionPct : '');
-  ponerValor('amortMes', amort ? (period === 'unica' ? amort.mes : amort.desde) : '');
-  activarSegmentado($('#amortPeriodicidad'), 'period', period);
-  activarSegmentado($('#amortModo'), 'modo', amort?.modo || 'plazo');
-  actualizarLabelMes(period);
+  const aportaciones = normalizarAportaciones(amort);
+  $('#amortActiva').checked = aportaciones.length > 0;
+  estado.aportaciones = aportaciones.map(aportacionAFormulario);
 
   sincronizarOpciones();
   actualizarPistaEuribor();
+  pintarRevisiones();
+  pintarAportaciones();
 }
 
 // ---------------------------------------------------------------------------
@@ -723,7 +1051,7 @@ function calcularGuardada(h) {
     const c = calcularRegistro(h);
     let situacion = null;
     if (h.config.fechaFirma) {
-      const filas = h.amort ? simularAmortizacionAnticipada(h.config, h.amort).filas : c.res.filasAmortizacion;
+      const filas = normalizarAportaciones(h.amort).length ? simularAmortizacionAnticipada(h.config, h.amort).filas : c.res.filasAmortizacion;
       situacion = situacionEnCurso(filas, h.config.capital, h.config.fechaFirma, mesActual());
     }
     return { ...c, situacion };
@@ -740,12 +1068,21 @@ const ORDENES = {
   nombre: (a, b) => a.h.nombre.localeCompare(b.h.nombre, 'es'),
 };
 
+const normalizar = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
 async function pintarGuardadas() {
-  const cont = $('#listaGuardadas');
   let lista;
   try { lista = await listarHipotecas(); } catch { lista = []; }
-  const items = lista.map((h) => ({ h, c: calcularGuardada(h) })).filter((x) => x.c);
+  estado.itemsGuardadas = lista.map((h) => ({ h, c: calcularGuardada(h) })).filter((x) => x.c);
+  pintarListaGuardadas();
+}
+
+/** Pinta la lista con la búsqueda, el filtro y el orden actuales (sin recalcular). */
+function pintarListaGuardadas() {
+  const cont = $('#listaGuardadas');
+  const items = estado.itemsGuardadas || [];
   $('#barraGuardadas').hidden = items.length < 2;
+  $('#filtrosGuardadas').hidden = items.length < 3;
   if (!items.length) {
     cont.innerHTML = estadoVacio('Aún no tienes hipotecas guardadas. Calcula una y pulsa «Guardar» para tenerla aquí y compararla.',
       `<span class="vacio-icono">${ICONOS.casa}</span>`,
@@ -755,13 +1092,41 @@ async function pintarGuardadas() {
   }
   const orden = estado.ajustes.ordenGuardadas || 'reciente';
   $('#ordenGuardadas').value = orden;
-  items.sort(ORDENES[orden] || ORDENES.reciente);
-  cont.innerHTML = items.map(({ h, c }) => renderTarjetaGuardada(h, c)).join('');
+
+  const f = estado.filtroGuardadas;
+  const q = normalizar(f.texto.trim());
+  const visibles = items.filter(({ h }) => {
+    if (f.tipo === 'curso' ? !h.config.fechaFirma : (f.tipo !== 'todas' && h.config.tipo !== f.tipo)) return false;
+    return !q || normalizar(`${h.nombre} ${h.banco || ''} ${h.notas || ''}`).includes(q);
+  }).sort(ORDENES[orden] || ORDENES.reciente);
+  const filtrando = !!q || f.tipo !== 'todas';
+  $('#cuentaGuardadas').textContent = filtrando ? `${visibles.length} de ${items.length}` : `${items.length} hipotecas`;
+
+  if (!visibles.length) {
+    cont.innerHTML = estadoVacio('Ninguna hipoteca coincide con la búsqueda.', '',
+      '<button type="button" class="btn-secundario btn-auto" id="btnQuitarFiltros">Quitar filtros</button>');
+    $('#btnQuitarFiltros').addEventListener('click', () => {
+      estado.filtroGuardadas = { texto: '', tipo: 'todas' };
+      $('#buscarGuardadas').value = '';
+      sincronizarChipsFiltro();
+      pintarListaGuardadas();
+    });
+    return;
+  }
+  cont.innerHTML = visibles.map(({ h, c }) => renderTarjetaGuardada(h, c)).join('');
   $$('.tarjeta-hipo', cont).forEach((tarjeta) => {
     const id = Number(tarjeta.dataset.id);
     $('[data-accion="ver"]', tarjeta).addEventListener('click', () => abrirGuardada(id));
     $('[data-accion="duplicar"]', tarjeta).addEventListener('click', () => duplicarGuardada(id));
     $('[data-accion="borrar"]', tarjeta).addEventListener('click', () => borrarGuardada(id));
+  });
+}
+
+function sincronizarChipsFiltro() {
+  $$('#filtroTipoGuardadas .filtro-chip').forEach((b) => {
+    const activa = b.dataset.filtro === estado.filtroGuardadas.tipo;
+    b.classList.toggle('activa', activa);
+    b.setAttribute('aria-pressed', String(activa));
   });
 }
 
@@ -833,7 +1198,7 @@ async function pintarComparador() {
   });
 
   const contenido = seleccionadas.length >= 2
-    ? tablaComparativa(seleccionadas.map((h) => ({ h, c: calcularRegistro(h), slot: slotDe.get(h.id) || 1 })))
+    ? controlesCriterio() + tablaComparativa(seleccionadas.map((h) => ({ h, c: calcularRegistro(h), slot: slotDe.get(h.id) || 1 })))
     : estadoVacio('Elige al menos dos hipotecas para compararlas.');
 
   cont.innerHTML = `
@@ -846,28 +1211,66 @@ async function pintarComparador() {
     else estado.seleccionComparar.add(id);
     pintarComparador();
   }));
+  $$('#segCriterio .seg', cont).forEach((b) => b.addEventListener('click', async () => {
+    estado.ajustes.criterioComparar = b.dataset.criterio;
+    await persistirAjustes();
+    pintarComparador();
+  }));
+  $('#inflacionComparar', cont)?.addEventListener('change', async (e) => {
+    const v = parseFloat(e.target.value);
+    if (!Number.isFinite(v) || v < -5 || v > 20) { toast('Indica una inflación entre −5 % y 20 %'); return; }
+    estado.ajustes.inflacion = v;
+    await persistirAjustes();
+    pintarComparador();
+  });
   activarGraficos(cont);
 }
 
+const criterioComparar = () => (estado.ajustes.criterioComparar === 'hoy' ? 'hoy' : 'total');
+const inflacionAjustes = () => (Number.isFinite(estado.ajustes.inflacion) ? estado.ajustes.inflacion : AJUSTES_DEFAULT.inflacion);
+
+/** Selector del criterio del ganador (coste total o en euros de hoy). */
+function controlesCriterio() {
+  const hoy = criterioComparar() === 'hoy';
+  return `
+    <div class="criterio-comparar">
+      <div class="segmented compacto ancho" id="segCriterio" role="radiogroup" aria-label="Decidir la más barata por">
+        <button type="button" class="seg ${hoy ? '' : 'activa'}" data-criterio="total" role="radio" aria-checked="${!hoy}">Total pagado</button>
+        <button type="button" class="seg ${hoy ? 'activa' : ''}" data-criterio="hoy" role="radio" aria-checked="${hoy}">En euros de hoy</button>
+      </div>
+      ${hoy ? `
+      <div class="campo campo-inflacion">
+        <label for="inflacionComparar">Inflación prevista</label>
+        <div class="input-sufijo"><input id="inflacionComparar" type="number" inputmode="decimal" step="0.1" min="-5" max="20" value="${String(inflacionAjustes())}" /><span class="sufijo">%/año</span></div>
+      </div>` : ''}
+    </div>`;
+}
+
 function tablaComparativa(items) {
-  const r = items.map((x) => x.c.resumen);
+  const inflacion = inflacionAjustes();
+  const r = items.map((x) => ({ ...x.c.resumen, enHoy: costeEnEurosDeHoy(x.c, inflacion) }));
   const n = items.length;
+  const hoy = criterioComparar() === 'hoy';
   const minIdx = (vals) => {
     let mi = -1;
     let mv = Infinity;
     vals.forEach((v, i) => { if (Number.isFinite(v) && v < mv) { mv = v; mi = i; } });
     return mi;
   };
-  const costes = r.map((x) => x.importeFinal);
+  const costes = r.map((x) => (hoy ? x.enHoy : x.importeFinal));
   const idxGanador = minIdx(costes);
   const ordenados = [...costes].sort((a, b) => a - b);
   const ahorro = ordenados[1] - ordenados[0];
+  // ¿Cambia el ganador con el otro criterio? Se avisa (sin cambiar la elección).
+  const idxOtro = minIdx(r.map((x) => (hoy ? x.importeFinal : x.enHoy)));
+  const otroGana = idxOtro !== idxGanador && idxOtro >= 0;
 
   const veredicto = `
     <section class="card hero hero-si veredicto-comp">
-      <span class="hero-etq">Más barata por coste total</span>
+      <span class="hero-etq">${hoy ? `Más barata en euros de hoy (inflación ${pct(inflacion, 1)})` : 'Más barata por coste total'}</span>
       <div class="hero-valor hero-nombre">${esc(items[idxGanador].h.nombre)}</div>
       <div class="hero-sub">${ahorro > 0.5 ? `${euro0(ahorro)} menos que la siguiente` : 'prácticamente empatada con la siguiente'}</div>
+      ${otroGana ? `<div class="hero-sub">${hoy ? 'Por total pagado' : `En euros de hoy (inflación ${pct(inflacion, 1)})`} ganaría <strong>${esc(items[idxOtro].h.nombre)}</strong>.</div>` : ''}
     </section>`;
 
   const cls = (i, esMejor) => [esMejor ? 'mejor' : '', i === idxGanador ? 'col-ganador' : ''].filter(Boolean).join(' ');
@@ -936,12 +1339,14 @@ function tablaComparativa(items) {
           ${hayVinculados ? fila('Productos vinculados', euro0, (x) => x.gastosVinculados, { resaltar: true }) : ''}
           ${fila('Intereses', euro0, (x) => x.totalIntereses, { resaltar: true, delta: true })}
           ${fila('Coste total', euro0, (x) => x.importeFinal, { resaltar: true, delta: true })}
+          ${fila(`En euros de hoy <small>(${pct(inflacion, 1)})</small>`, euro0, (x) => x.enHoy, { resaltar: true, delta: true })}
           ${filaTae()}
           ${hayAhorro ? fila('Ahorro necesario', euro0, (x) => x.ahorroNecesario, { resaltar: true, delta: true }) : ''}
         </tbody>
       </table>
     </div>
-    <p class="muted nota-tabla">En verde, el mejor valor de cada fila; la columna resaltada es la de menor coste total. El <strong>+importe</strong> es lo que cuesta de más frente a la mejor.</p>
+    <p class="muted nota-tabla">En verde, el mejor valor de cada fila; la columna resaltada es la de menor ${hoy ? 'coste en euros de hoy' : 'coste total'}. El <strong>+importe</strong> es lo que cuesta de más frente a la mejor.</p>
+    <p class="muted nota-tabla"><strong>En euros de hoy</strong>: lo que vale hoy todo lo que pagarás (cuotas, productos y comisión), descontando una inflación del ${pct(inflacion, 1)} anual. Un euro dentro de 25 años vale menos que hoy, así que este criterio penaliza menos los plazos largos que el total pagado.</p>
     ${hayTae ? '<p class="muted nota-tabla">* El coste total y la TAE incluyen los productos estimados a partir de la TAE del banco.</p>' : ''}`;
 }
 
@@ -987,7 +1392,7 @@ function guardarFormularioPendiente() {
     const hayDatos = cfg.capital != null || !!estado.ultimoResultado;
     // La vista se guarda siempre; el formulario de Calcular, solo si tiene algo.
     sessionStorage.setItem(CLAVE_FORM_PENDIENTE, JSON.stringify(hayDatos
-      ? { cfg, datosVivienda, amort, editando: estado.editando, calculado: !!estado.ultimoResultado, vista: estado.vista }
+      ? { cfg, datosVivienda, amort, aportaciones: estado.aportaciones, tinRevisiones: estado.tinRevisiones, editando: estado.editando, calculado: !!estado.ultimoResultado, vista: estado.vista }
       : { vista: estado.vista }));
   } catch { /* ignorar */ }
 }
@@ -1001,6 +1406,9 @@ function restaurarFormularioPendiente() {
   if (!p) return;
   if (p.cfg) {
     aplicarConfigAlFormulario(p.cfg, p.datosVivienda, p.amort);
+    // Lo escrito aunque no fuera válido todavía (aportaciones a medias, TIN de revisiones).
+    if (Array.isArray(p.aportaciones) && p.aportaciones.length) { estado.aportaciones = p.aportaciones; pintarAportaciones(); }
+    if (p.tinRevisiones && typeof p.tinRevisiones === 'object') { estado.tinRevisiones = p.tinRevisiones; pintarRevisiones(); }
     estado.editando = p.editando || null;
     actualizarBannerEdicion();
     if (p.calculado && !validarConfig(p.cfg)) calcularYMostrar({ desplazar: false });
@@ -1213,22 +1621,47 @@ function bindEventos() {
   // Campos de Euríbor: lo que escribe el usuario deja de ser automático.
   $$('.campo-euribor').forEach((el) => el.addEventListener('input', () => { delete el.dataset.auto; actualizarPistaEuribor(); }));
 
-  // Segmentados de opciones
-  $$('#amortPeriodicidad .seg').forEach((b) => b.addEventListener('click', () => {
-    activarSegmentado($('#amortPeriodicidad'), 'period', b.dataset.period);
-    actualizarLabelMes(b.dataset.period);
+  // Revisión del tipo y Euríbor real (hipoteca en curso)
+  $$('#segRevision .seg').forEach((b) => b.addEventListener('click', () => {
+    activarSegmentado($('#segRevision'), 'revision', b.dataset.revision);
+    pintarRevisiones();
   }));
-  $$('#amortModo .seg').forEach((b) => b.addEventListener('click', () => activarSegmentado($('#amortModo'), 'modo', b.dataset.modo)));
-  $$('#segRevision .seg').forEach((b) => b.addEventListener('click', () => activarSegmentado($('#segRevision'), 'revision', b.dataset.revision)));
+  // Cualquier cambio del formulario puede mover las fechas de las revisiones o
+  // pasar las aportaciones de «mes» a «fecha» (salvo lo que se escribe dentro).
+  const alCambiar = (e) => {
+    if (e.target.closest('#listaRevisiones, #listaAportaciones')) return;
+    pintarRevisionesDiferido();
+    if (['cursoActiva', 'fechaFirma'].includes(e.target.id)) pintarAportaciones();
+  };
+  $('#formHipoteca').addEventListener('input', alCambiar);
+  $('#formHipoteca').addEventListener('change', alCambiar);
+
+  // Aportaciones
+  $('#btnAnadirAportacion').addEventListener('click', () => {
+    const ult = estado.aportaciones[estado.aportaciones.length - 1];
+    estado.aportaciones.push({ ...nuevaAportacion(), modo: ult?.modo || 'plazo' });
+    pintarAportaciones();
+    $(`#apImporte${estado.aportaciones.length - 1}`)?.focus();
+  });
 
   $('#formHipoteca').addEventListener('submit', (e) => { e.preventDefault(); calcularYMostrar(); });
   $('#btnCerrarEdicion').addEventListener('click', nuevoCalculo);
+  $('#btnEditarNotas').addEventListener('click', editarNotasGuardada);
 
   $('#ordenGuardadas').addEventListener('change', async (e) => {
     estado.ajustes.ordenGuardadas = e.target.value;
     await persistirAjustes();
-    pintarGuardadas();
+    pintarListaGuardadas();
   });
+  $('#buscarGuardadas').addEventListener('input', (e) => {
+    estado.filtroGuardadas.texto = e.target.value;
+    pintarListaGuardadas();
+  });
+  $$('#filtroTipoGuardadas .filtro-chip').forEach((b) => b.addEventListener('click', () => {
+    estado.filtroGuardadas.tipo = b.dataset.filtro;
+    sincronizarChipsFiltro();
+    pintarListaGuardadas();
+  }));
 }
 
 async function init() {
@@ -1241,9 +1674,12 @@ async function init() {
   poblarCCAA();
   bindEventos();
   bindAjustes();
+  const serie = leerSerieCache();
+  if (serie) fijarSerie(serie.puntos);
   cambiarTipo('fija');
   aplicarDefaults();
   pintarTrayectoria();
+  pintarAportaciones();
   sincronizarOpciones();
   initHerramientas({ navegar, obtenerEuribor: () => estado.euribor, ajustes: () => estado.ajustes });
   // Al recargar, el navegador conserva el historial: se arranca en la vista de

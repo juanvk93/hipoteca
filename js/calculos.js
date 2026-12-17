@@ -192,25 +192,60 @@ function trayectoriaEuribor(cfg) {
   return Array.isArray(cfg.euriborAnual) ? cfg.euriborAnual.filter((v) => Number.isFinite(v)) : [];
 }
 
+const esNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
+/** Revisiones reales ya producidas (cfg.revisiones) saneadas, o []. */
+function revisionesReales(cfg) {
+  return Array.isArray(cfg.revisiones) ? cfg.revisiones : [];
+}
+
 /**
- * Tramos del periodo variable. Con Euríbor constante es un solo tramo; con una
- * trayectoria (`cfg.euriborAnual`, valores para el año 1, 2… del periodo
- * variable) se parte en tramos anuales y el último valor se mantiene el resto
- * del plazo. En cada tramo la cuota se recalcula (revisión anual).
+ * Tramos del periodo variable.
+ *  · Euríbor constante: un solo tramo.
+ *  · Con trayectoria (`cfg.euriborAnual`, valores para el año 1, 2… del periodo
+ *    variable): tramos anuales; el último valor se mantiene hasta el final.
+ *  · Con revisiones reales (`cfg.revisiones`, una por periodo de revisión de
+ *    `cfg.revisionMeses` meses desde el inicio del variable): cada periodo con
+ *    dato usa su Euríbor real (o el TIN que fijó el banco, si se indica); los
+ *    periodos sin dato siguen la trayectoria o el Euríbor constante.
+ * En cada tramo la cuota se recalcula (revisión).
  */
 function tramosVariables(diferencial, cfg, meses) {
   const tray = trayectoriaEuribor(cfg);
-  if (!tray.length) return [{ nombre: 'variable', tinAnual: tipoAplicado(diferencial, cfg.euribor), euribor: cfg.euribor, meses }];
+  const revs = revisionesReales(cfg);
+  if (!tray.length && !revs.length) return [{ nombre: 'variable', tinAnual: tipoAplicado(diferencial, cfg.euribor), euribor: cfg.euribor, meses }];
+
+  const periodo = cfg.revisionMeses === 6 ? 6 : 12;
+  const hayReales = revs.some((r) => r && (esNum(r.tin) || esNum(r.euribor)));
+  const datoMes = (j) => {
+    const k = Math.floor(j / periodo);
+    const r = revs[k];
+    if (r && (esNum(r.tin) || esNum(r.euribor))) {
+      const eur = esNum(r.euribor) ? r.euribor : null;
+      return {
+        clave: `r${k}`,
+        tinAnual: esNum(r.tin) ? r.tin : tipoAplicado(diferencial, eur),
+        euribor: eur,
+        revision: k + 1,
+        fechaRevision: typeof r.fecha === 'string' ? r.fecha : null,
+        tinManual: esNum(r.tin),
+      };
+    }
+    if (tray.length) {
+      const a = Math.min(Math.floor(j / 12), tray.length - 1);
+      return { clave: `a${a}`, tinAnual: tipoAplicado(diferencial, tray[a]), euribor: tray[a], anoVariable: a + 1, previsto: hayReales };
+    }
+    return { clave: 'c', tinAnual: tipoAplicado(diferencial, cfg.euribor), euribor: cfg.euribor, previsto: hayReales };
+  };
+
   const out = [];
-  let resto = meses;
-  for (let k = 0; resto > 0; k++) {
-    const ultimo = k >= tray.length - 1;
-    const m = ultimo ? resto : Math.min(12, resto);
-    const eur = tray[Math.min(k, tray.length - 1)];
-    out.push({ nombre: 'variable', tinAnual: tipoAplicado(diferencial, eur), euribor: eur, meses: m, anoVariable: k + 1 });
-    resto -= m;
+  for (let j = 0; j < meses; j++) {
+    const d = datoMes(j);
+    const ult = out[out.length - 1];
+    if (ult && ult.clave === d.clave) ult.meses++;
+    else out.push({ nombre: 'variable', ...d, meses: 1 });
   }
-  return out;
+  return out.map(({ clave, ...t }) => t);
 }
 
 /**
@@ -305,6 +340,10 @@ export function calcularHipoteca(cfg) {
       tinAnual: tramo.tinAnual,
       anoVariable: tramo.anoVariable || null,
       euribor: Number.isFinite(tramo.euribor) ? tramo.euribor : null,
+      revision: tramo.revision || null,
+      fechaRevision: tramo.fechaRevision || null,
+      tinManual: !!tramo.tinManual,
+      previsto: !!tramo.previsto,
       mesInicio: mesCursor,
       meses: cuadro.filas.length,
       anos: cuadro.filas.length / 12,
@@ -455,7 +494,10 @@ export function calcularEscenarios(cfg, deltas = [-1, -0.5, 0, 0.5, 1, 2]) {
     if (tray.length) cfgEsc.euriborAnual = tray.map((v) => v + delta);
     const res = calcularHipoteca(cfgEsc);
     // Para variable, la cuota relevante es la única; para mixta, la del tramo variable.
-    const tramoVar = res.tramos.find((t) => t.nombre === 'variable');
+    // Las revisiones reales ya pasadas no cambian con el escenario: la cuota de
+    // referencia es la del primer tramo variable futuro.
+    const tramoVar = res.tramos.find((t) => t.nombre === 'variable' && !t.revision)
+      || res.tramos.find((t) => t.nombre === 'variable');
     return {
       delta,
       euribor: euriborEsc,
@@ -471,18 +513,47 @@ export function calcularEscenarios(cfg, deltas = [-1, -0.5, 0, 0.5, 1, 2]) {
 }
 
 /**
+ * Normaliza las aportaciones extra a una lista. Admite el formato antiguo (un
+ * solo objeto) y el actual (array). Descarta las que no tienen importe.
+ * Cada aportación: { importe, periodicidad: 'unica'|'mensual'|'anual',
+ *   mes (única) | desde (periódicas), modo: 'plazo'|'cuota', comisionPct, fecha? }
+ */
+export function normalizarAportaciones(amort) {
+  if (!amort) return [];
+  const lista = Array.isArray(amort) ? amort : [amort];
+  return lista
+    .filter((a) => a && esNum(a.importe) && a.importe > 0)
+    .map((a) => {
+      const periodicidad = ['unica', 'mensual', 'anual'].includes(a.periodicidad) ? a.periodicidad : 'unica';
+      const n = {
+        importe: a.importe,
+        periodicidad,
+        modo: a.modo === 'cuota' ? 'cuota' : 'plazo',
+        comisionPct: esNum(a.comisionPct) && a.comisionPct > 0 ? a.comisionPct : 0,
+      };
+      if (periodicidad === 'unica') n.mes = Math.max(1, Math.round(esNum(a.mes) ? a.mes : 12));
+      else n.desde = Math.max(1, Math.round(esNum(a.desde) ? a.desde : 1));
+      if (parsearMes(a.fecha)) n.fecha = a.fecha;
+      return n;
+    });
+}
+
+/** ¿Hay aportación de `a` en el mes `m`? */
+function aportaEnMes(a, m) {
+  if (a.periodicidad === 'unica') return m === a.mes;
+  if (a.periodicidad === 'mensual') return m >= a.desde;
+  return m >= a.desde && (m - a.desde) % 12 === 0; // anual
+}
+
+/**
  * Simula amortizaciones anticipadas (aportaciones extra de capital) sobre una
  * hipoteca y las compara con el escenario base (sin amortizar).
  *
  * @param {object} cfg  Configuración de la hipoteca.
- * @param {object} amort  Opciones de amortización:
- *   importe: number          Importe de cada aportación extra (€).
- *   periodicidad: string     'unica' | 'mensual' | 'anual'.
- *   mes: number              Mes de la aportación (solo 'unica').
- *   desde: number            Mes desde el que empiezan las aportaciones periódicas.
- *   modo: string             'cuota' (mantener plazo, bajar cuota) | 'plazo'
- *                            (mantener cuota, acortar plazo).
- *   comisionPct: number      Comisión de amortización anticipada (% del importe).
+ * @param {object|object[]} amort  Una aportación o una lista (ver
+ *   normalizarAportaciones). Cada una elige su modo: 'plazo' (mantener cuota,
+ *   acortar plazo) o 'cuota' (mantener plazo, bajar cuota). Si en un mismo mes
+ *   coinciden las dos, primero se acorta el plazo y luego se baja la cuota.
  * @returns {object} Resultado con cuadro, ahorros y comparación con la base.
  */
 export function simularAmortizacionAnticipada(cfg, amort) {
@@ -500,20 +571,11 @@ export function simularAmortizacionAnticipada(cfg, amort) {
     cursor += t.meses;
   }
 
-  const importe = amort.importe || 0;
-  const modo = amort.modo === 'plazo' ? 'plazo' : 'cuota';
-  const period = amort.periodicidad || 'unica';
-  const mesUnica = Math.max(1, Math.round(amort.mes || 12));
-  const desde = Math.max(1, Math.round(amort.desde || 1));
-  const comPct = amort.comisionPct || 0;
-
-  const aplicaExtra = (m) => {
-    if (importe <= 0) return false;
-    if (period === 'unica') return m === mesUnica;
-    if (period === 'mensual') return m >= desde;
-    if (period === 'anual') return m >= desde && (m - desde) % 12 === 0;
-    return false;
-  };
+  const aportaciones = normalizarAportaciones(amort);
+  const enPlazo = aportaciones.filter((a) => a.modo === 'plazo');
+  const enCuota = aportaciones.filter((a) => a.modo === 'cuota');
+  const modos = new Set(aportaciones.map((a) => a.modo));
+  const modo = modos.size > 1 ? 'mixto' : (modos.has('cuota') ? 'cuota' : 'plazo');
 
   const filas = [];
   let pendiente = cfg.capital;
@@ -545,22 +607,31 @@ export function simularAmortizacionAnticipada(cfg, amort) {
 
     let extra = 0;
     let comision = 0;
-    if (aplicaExtra(m) && pendiente > 0) {
-      extra = Math.min(importe, pendiente);
-      comision = (extra * comPct) / 100;
-      pendiente -= extra;
-      totalExtra += extra;
-      totalComisiones += comision;
-      if (modo === 'cuota') {
-        // Modo cuota: recalcular la cuota para el plazo restante original.
-        const restantes = mesFin - m;
-        if (restantes > 0 && pendiente > 0) cuota = cuotaFrancesa(pendiente, tin, restantes);
-      } else if (pendiente > 0) {
-        // Modo plazo: misma cuota; el préstamo termina antes.
-        const n = numeroCuotas(pendiente, tin, cuota);
-        if (Number.isFinite(n)) mesFin = Math.min(mesFin, m + Math.ceil(n - 1e-9));
+    // Aporta las de un modo en este mes; devuelve lo aportado.
+    const aportar = (lista) => {
+      let suma = 0;
+      for (const a of lista) {
+        if (pendiente <= 0 || !aportaEnMes(a, m)) continue;
+        const x = Math.min(a.importe, pendiente);
+        pendiente -= x;
+        suma += x;
+        comision += (x * a.comisionPct) / 100;
       }
+      extra += suma;
+      return suma;
+    };
+    // Reducir plazo: misma cuota; el préstamo termina antes.
+    if (aportar(enPlazo) > 0 && pendiente > 0) {
+      const n = numeroCuotas(pendiente, tin, cuota);
+      if (Number.isFinite(n)) mesFin = Math.min(mesFin, m + Math.ceil(n - 1e-9));
     }
+    // Reducir cuota: se recalcula para el plazo que quede.
+    if (aportar(enCuota) > 0 && pendiente > 0) {
+      const restantes = mesFin - m;
+      if (restantes > 0) cuota = cuotaFrancesa(pendiente, tin, restantes);
+    }
+    totalExtra += extra;
+    totalComisiones += comision;
 
     filas.push({
       mes: m,
@@ -588,6 +659,7 @@ export function simularAmortizacionAnticipada(cfg, amort) {
   return {
     base,
     modo,
+    aportaciones,
     filas,
     resumenAnual: agruparPorAnos(filas),
     mesesReales,
@@ -751,4 +823,68 @@ export function proximaRevision(cfg, filas, tramos, pagadas, euriborNuevo, revis
     diferencia: cuotaNueva - cuotaActual,
     cuotaPrevista: filas[mes - 1].cuota,
   };
+}
+
+/**
+ * Cuota (1-based) en la que empieza el periodo variable, o null si es fija.
+ * Sigue las mismas reglas que resolverTramos (el tipo de entrada solo cuenta si
+ * cabe en el plazo).
+ */
+export function inicioVariable(cfg) {
+  if (cfg.tipo === 'mixta') return Math.max(0, Math.round((cfg.anosMixtaFija || 0) * 12)) + 1;
+  if (cfg.tipo !== 'variable') return null;
+  const total = Math.round((cfg.anosVariable || 0) * 12);
+  const promo = cfg.promoActiva ? Math.max(0, Math.round(cfg.promoMeses || 0)) : 0;
+  return promo > 0 && promo < total ? promo + 1 : 1;
+}
+
+/** Número total de cuotas según la configuración (sin calcular el cuadro). */
+function mesesDeConfig(cfg) {
+  if (cfg.tipo === 'fija') return Math.round((cfg.anosFija || 0) * 12);
+  if (cfg.tipo === 'variable') return Math.round((cfg.anosVariable || 0) * 12);
+  return Math.round((cfg.anosMixtaFija || 0) * 12) + Math.round((cfg.anosMixtaVariable || 0) * 12);
+}
+
+/**
+ * Revisiones del tipo que ya se han producido en una hipoteca en curso
+ * (variable o mixta). La revisión k (0 = inicio del periodo variable) se aplica
+ * desde la cuota `inicio + k·periodo`, y su fecha es la del mes anterior a esa
+ * cuota (la cuota n vence n meses después de la firma).
+ *
+ * @param {object} cfg  Configuración con fechaFirma y revisionMeses (6 o 12).
+ * @param {string} [hoy]  'AAAA-MM' de referencia.
+ * @param {number} [desfase=2]  Meses entre el Euríbor de referencia y la revisión.
+ * @returns {Array<{k:number, mes:number, fecha:string, referencia:string}>}
+ */
+export function revisionesPasadas(cfg, hoy = mesActual(), desfase = 2) {
+  if (!parsearMes(cfg.fechaFirma) || !parsearMes(hoy)) return [];
+  const inicio = inicioVariable(cfg);
+  if (inicio == null) return [];
+  const total = mesesDeConfig(cfg);
+  const periodo = cfg.revisionMeses === 6 ? 6 : 12;
+  const out = [];
+  for (let k = 0; ; k++) {
+    const mes = inicio + k * periodo;
+    if (mes > total) break;
+    const fecha = sumarMeses(cfg.fechaFirma, mes - 1);
+    if (fecha > hoy) break;
+    out.push({ k, mes, fecha, referencia: sumarMeses(fecha, -Math.max(0, Math.round(desfase || 0))) });
+  }
+  return out;
+}
+
+/**
+ * Valor actual («en euros de hoy») de una serie de pagos mensuales descontados
+ * a una inflación anual constante. El pago i (0-based) se hace i+1 meses
+ * después de la fecha de referencia; `inicial` se paga en esa fecha.
+ */
+export function valorActual(pagos, inflacionAnual, inicial = 0) {
+  const i = Math.pow(1 + (inflacionAnual || 0) / 100, 1 / 12) - 1;
+  let va = inicial;
+  let f = 1;
+  for (const p of pagos) {
+    f *= 1 + i;
+    va += p / f;
+  }
+  return va;
 }

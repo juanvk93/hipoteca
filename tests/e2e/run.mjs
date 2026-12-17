@@ -252,7 +252,7 @@ try {
     await t(`__t.chk('promoActiva', true); __t.val('promoMeses', '6'); __t.val('promoTin', '2.5');
       __t.chk('cursoActiva', true); __t.val('fechaFirma', '2023-05');
       __t.chk('viviendaActiva', true); __t.val('valorInmueble', '250000');
-      __t.chk('amortActiva', true); __t.val('amortImporte', '10000'); __t.val('amortMes', '24');
+      __t.chk('amortActiva', true); __t.val('apImporte0', '10000'); __t.val('apCuando0', '2025-05');
       __t.chk('bonifActiva', true); __t.val('bonifIncremento', '1');
       __t.chk('taeActiva', true); __t.val('taeObjetivo', '3.5');
       __t.submit('#formHipoteca')`);
@@ -320,6 +320,15 @@ try {
     await esperar(`__t.activa() === 'vista-calcular' && __t.vis('#resultados .hero')`, 4000, 'abrir guardada');
     asegurar(await t(`__t.txt('#bannerEdicionNombre') === 'Prueba fija'`), 'aviso de edición');
     asegurar(await c.evaluar(`document.getElementById('promoActiva').checked && document.getElementById('fechaFirma').value === '2023-05' && document.getElementById('amortActiva').checked`), 'opciones no restauradas');
+    // Editar las notas desde el aviso de edición: solo cambian nombre/banco/notas, no la configuración.
+    await t(`__t.click('#btnEditarNotas')`);
+    await esperar(`!!document.querySelector('.modal-fondo.show #mNotas')`, 3000, 'ventana de notas');
+    await c.evaluar(`document.querySelector('.modal-fondo.show #mNotas').value = 'Llamar al gestor\\nOferta hasta enero'; true`);
+    await t(`__t.click('.modal-fondo.show .btn-principal')`);
+    await esperar(`__t.vis('#bannerEdicionNotas') && __t.txt('#bannerEdicionNotas').includes('Oferta hasta enero')`, 3000, 'notas en el aviso');
+    const guardada = await c.evaluar(`new Promise((res) => { const r = indexedDB.open('hipotecaDB'); r.onsuccess = () => { const q = r.result.transaction('hipotecas').objectStore('hipotecas').getAll(); q.onsuccess = () => { const h = q.result.find((x) => x.nombre === 'Prueba fija'); r.result.close(); res(JSON.stringify({ notas: h.notas, capital: h.config.capital, firma: h.config.fechaFirma })); }; }; })`);
+    const g = JSON.parse(guardada);
+    asegurar(g.notas === 'Llamar al gestor\nOferta hasta enero' && g.capital > 0 && g.firma === '2023-05', `notas mal guardadas: ${guardada}`);
     return `${n0} guardadas`;
   });
 
@@ -335,6 +344,121 @@ try {
     await t(`__t.click('#btnCerrarEdicion')`);
   });
 
+  await paso('Guardadas: buscar y filtrar', async () => {
+    await t(`__t.click('.nav-item[data-vista="guardadas"]')`);
+    await esperar(`__t.vis('#filtrosGuardadas') && document.querySelectorAll('.tarjeta-hipo').length >= 3`, 4000, 'filtros visibles');
+    const total = await c.evaluar(`document.querySelectorAll('.tarjeta-hipo').length`);
+    await t(`__t.val('buscarGuardadas', 'bbva')`);
+    await captura('guardadas-filtro');
+    const nombres = await c.evaluar(`[...document.querySelectorAll('.th-nombre')].map((x) => x.textContent).join('|')`);
+    asegurar(nombres.includes('Prueba fija') && !nombres.includes('Prueba variable'), `búsqueda por banco: ${nombres}`);
+    asegurar(/^\d+ de \d+$/.test(await t(`__t.txt('#cuentaGuardadas')`)), 'cuenta «x de y»');
+    await t(`__t.val('buscarGuardadas', 'HOGAR')`); // notas, sin distinguir mayúsculas
+    asegurar((await c.evaluar(`document.querySelectorAll('.tarjeta-hipo').length`)) >= 1, 'búsqueda en notas');
+    await t(`__t.val('buscarGuardadas', ''); __t.click('#filtroTipoGuardadas [data-filtro="variable"]')`);
+    const tipos = await c.evaluar(`[...document.querySelectorAll('.th-badge')].map((x) => x.textContent.trim()).join('|')`);
+    asegurar(tipos && tipos.split('|').every((x) => x === 'Variable'), `filtro por tipo: ${tipos}`);
+    await t(`__t.val('buscarGuardadas', 'zzzz')`);
+    asegurar(await t(`__t.vis('#btnQuitarFiltros')`), 'estado vacío con «Quitar filtros»');
+    await t(`__t.click('#btnQuitarFiltros')`);
+    asegurar((await c.evaluar(`document.querySelectorAll('.tarjeta-hipo').length`)) === total, 'quitar filtros devuelve todas');
+    return `${total} guardadas`;
+  });
+
+  await paso('Hipoteca en curso con el Euríbor real en las revisiones pasadas', async () => {
+    // Serie del BCE simulada (año − 2020 + mes/100), reciente para que no se descargue.
+    await c.evaluar(`(() => {
+      const puntos = []; const hoy = new Date();
+      for (let d = new Date(2019, 0, 1); d < new Date(hoy.getFullYear(), hoy.getMonth(), 1); d.setMonth(d.getMonth() + 1)) {
+        puntos.push({ periodo: d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'), valor: d.getFullYear() - 2020 + (d.getMonth() + 1) / 100 });
+      }
+      localStorage.setItem('euribor_serie_v1', JSON.stringify({ ts: Date.now(), puntos }));
+      return true;
+    })()`);
+    await t(`__t.click('.nav-item[data-vista="calcular"]')`);
+    await t(`__t.click('#btnCerrarEdicion')`).catch(() => {});
+    await t(`__t.click('#segTipo [data-tipo="variable"]'); __t.val('capital', '200000'); __t.val('diferencialVariable', '1'); __t.val('euriborVariable', '3'); __t.val('anosVariable', '25')`);
+    await t(`__t.chk('cursoActiva', true); __t.val('fechaFirma', '2021-03')`);
+    await esperar(`!!document.querySelector('#listaRevisiones details')`, 3000, 'lista de revisiones');
+    const filas = await c.evaluar(`document.querySelectorAll('#listaRevisiones .rev-fila').length`);
+    asegurar(filas >= 5, `revisiones pasadas: ${filas}`);
+    const primera = await t(`__t.txt('#listaRevisiones .rev-fila')`);
+    asegurar(primera.includes('2021') && primera.includes('1,010 %'), `primera revisión (Euríbor de ene 2021): ${primera}`);
+    await t(`__t.submit('#formHipoteca')`);
+    await esperar(`__t.vis('#resultados .hero')`, 4000, 'resultados');
+    let hero = await t(`__t.txt('#resultados .hero')`);
+    asegurar(hero.includes('Revisión') && hero.includes('Próximas revisiones') && hero.includes('2,01 %'), `hero con revisiones reales: ${hero.slice(0, 300)}`);
+    // TIN de la carta del banco en la segunda revisión.
+    await t(`document.querySelector('#listaRevisiones details').open = true; __t.val('rev1', '4.5'); __t.submit('#formHipoteca')`);
+    await c.dormir(300);
+    await c.evaluar(`document.getElementById('listaRevisiones').scrollIntoView({ block: 'start' }); window.scrollBy(0, -120); true`);
+    await captura('revisiones');
+    await c.evaluar(`document.querySelector('#resultados .hero').scrollIntoView({ block: 'start' }); window.scrollBy(0, -70); true`);
+    await captura('hero-revisiones');
+    hero = await t(`__t.txt('#resultados .hero')`);
+    asegurar(hero.includes('4,50 %'), 'el TIN manual no se aplica');
+    await t(`__t.val('rev1', '50'); __t.submit('#formHipoteca')`);
+    await c.dormir(200);
+    asegurar((await toast()) === 'El TIN de una revisión debe estar entre 0 % y 30 %.', `toast: ${await toast()}`);
+    asegurar(await c.evaluar(`document.getElementById('rev1').closest('.rev-fila').classList.contains('con-error')`), 'sin marca de error en la revisión');
+    await t(`__t.val('rev1', '4.5'); __t.submit('#formHipoteca')`);
+    await esperar(`__t.vis('#resultados .hero')`, 4000, 'resultados corregidos');
+    asegurar((await t(`__t.txt('#resultados')`)).includes('Tu hipoteca hoy'), 'sin situación de hoy');
+    await guardarComo('Variable en curso');
+    await t(`__t.click('#btnNuevoCalculo')`);
+    await t(`__t.click('.nav-item[data-vista="guardadas"]')`);
+    await esperar(`!!__t.tarjeta('Variable en curso')`, 4000, 'guardada');
+    await t(`__t.tarjeta('Variable en curso').querySelector('[data-accion="ver"]').click()`);
+    await esperar(`__t.vis('#resultados .hero') && !!document.getElementById('rev1')`, 4000, 'abrir guardada');
+    asegurar((await c.evaluar(`document.getElementById('rev1').value`)) === '4.5' && (await c.evaluar(`document.getElementById('euriborRealActiva').checked`)), 'no conserva el TIN manual');
+    return `${filas} revisiones`;
+  });
+
+  await paso('Varias aportaciones con fecha (plazo y cuota)', async () => {
+    await t(`__t.chk('amortActiva', true); __t.val('apImporte0', '10000'); __t.val('apCuando0', '2023-06')`);
+    await t(`__t.click('#btnAnadirAportacion')`);
+    await esperar(`!!document.getElementById('apImporte1')`, 2000, 'segunda aportación');
+    await t(`document.querySelectorAll('.aportacion')[1].querySelector('[data-seg="periodicidad"] [data-valor="mensual"]').click(); true`);
+    await t(`document.querySelectorAll('.aportacion')[1].querySelector('[data-seg="modo"] [data-valor="cuota"]').click(); true`);
+    await t(`__t.val('apImporte1', '200'); __t.val('apCuando1', '2024-01'); __t.submit('#formHipoteca')`);
+    await c.dormir(400);
+    const txt = await t(`__t.txt('#resultados')`);
+    asegurar(txt.includes('Amortización anticipada · plazo y cuota'), 'sin la tarjeta de modo mixto');
+    asegurar((await c.evaluar(`document.querySelectorAll('#resultados .lista-aport li').length`)) === 2, 'no lista las dos aportaciones');
+    await c.evaluar(`document.querySelectorAll('.aportacion')[1].scrollIntoView({ block: 'center' }); true`);
+    await captura('aportaciones');
+    await c.evaluar(`[...document.querySelectorAll('#resultados .card')].find((x) => x.textContent.includes('Amortización anticipada')).scrollIntoView({ block: 'start' }); window.scrollBy(0, -70); true`);
+    await captura('amortizacion-resultado');
+    asegurar(!/NaN|undefined|Infinity/.test(txt), 'texto con NaN/undefined');
+    await t(`__t.val('apCuando0', '2020-01'); __t.submit('#formHipoteca')`);
+    await c.dormir(200);
+    asegurar((await toast()).includes('anterior a la primera cuota'), `toast: ${await toast()}`);
+    await t(`__t.val('apCuando0', '2023-06'); __t.submit('#formHipoteca')`);
+    await c.dormir(300);
+  });
+
+  await paso('Impuestos: tipo reducido, tasación e IPSI', async () => {
+    await t(`__t.click('#btnNuevoCalculo')`);
+    await c.dormir(200);
+    await t(`__t.val('capital', '160000'); __t.val('tinFija', '3'); __t.val('anosFija', '25');
+      __t.chk('viviendaActiva', true); __t.val('valorInmueble', '200000'); __t.val('ccaa', '13'); __t.chk('viviendaHabitual', true);
+      document.getElementById('bloqueComprador').open = true; __t.val('compEdad', '30'); __t.chk('compRural', true);
+      __t.submit('#formHipoteca')`);
+    await esperar(`!!document.querySelector('#resultados .imp-benef')`, 4000, 'tipo reducido aplicado');
+    await c.evaluar(`document.querySelector('#resultados .imp-benef').closest('.card').scrollIntoView({ block: 'start' }); window.scrollBy(0, -70); true`);
+    await captura('impuestos-reducido');
+    await c.evaluar(`document.getElementById('bloqueComprador').scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); true`);
+    await captura('comprador');
+    let txt = await t(`__t.txt('#resultados')`);
+    asegurar(txt.includes('ITP (0 %)') && txt.includes('Jóvenes hasta 34 años') && txt.includes('Sin la reducción: 6 %'), 'joven en municipio pequeño de Madrid: ITP 0 %');
+    asegurar(txt.includes('Tasación') && txt.includes('350'), 'sin la línea de tasación');
+    await t(`__t.val('ccaa', '18'); __t.chk('obraNueva', true); __t.submit('#formHipoteca')`);
+    await c.dormir(300);
+    txt = await t(`__t.txt('#resultados')`);
+    asegurar(txt.includes('IPSI (0,5 %)') && txt.includes('AJD (0,25 %)'), 'Ceuta obra nueva: IPSI 0,5 % y AJD 0,25 %');
+    await captura('impuestos');
+  });
+
   await paso('Comparador: veredicto, gráficos y selección', async () => {
     await t(`__t.click('.nav-item[data-vista="comparar"]')`);
     await esperar(`!!document.querySelector('.veredicto-comp')`, 4000, 'veredicto');
@@ -345,6 +469,17 @@ try {
     await t(`document.querySelectorAll('.pildora-sel').forEach((p) => p.click())`);
     await esperar(`!!document.querySelector('.veredicto-comp')`, 3000, 'veredicto con todas');
     await captura('comparador');
+    // Criterio «en euros de hoy» con la inflación configurable.
+    asegurar((await t(`__t.txt('.tabla-comparar')`)).includes('En euros de hoy'), 'falta la fila en euros de hoy');
+    await t(`__t.click('#segCriterio [data-criterio="hoy"]')`);
+    await esperar(`__t.txt('.veredicto-comp .hero-etq')?.includes('euros de hoy') && !!document.getElementById('inflacionComparar')`, 3000, 'criterio euros de hoy');
+    await t(`__t.val('inflacionComparar', '3')`);
+    await c.dormir(300);
+    await c.evaluar(`window.scrollTo(0, 0); true`);
+    await captura('comparador-hoy');
+    await esperar(`__t.txt('.veredicto-comp .hero-etq')?.includes('3,0 %')`, 3000, 'inflación 3 %');
+    await t(`__t.click('#segCriterio [data-criterio="total"]')`);
+    await esperar(`__t.txt('.veredicto-comp .hero-etq') === 'Más barata por coste total'`, 3000, 'vuelta a coste total');
   });
 
   await paso('Utilidades: ¿cuánto me prestan?, cambio e invertir', async () => {
@@ -354,7 +489,7 @@ try {
     await c.dormir(300);
     await t(`__t.val('aseIngresos', '3500'); __t.val('aseDeudas', '200'); __t.val('aseAhorros', '60000'); __t.val('aseTin', '3'); __t.val('aseAnos', '30'); __t.submit('#formAsequibilidad')`);
     await c.dormir(400);
-    asegurar((await t(`__t.txt('#resAsequibilidad .hero')`))?.includes('223.178'), 'precio máximo esperado 223.178 €');
+    asegurar((await t(`__t.txt('#resAsequibilidad .hero')`))?.includes('226.960'), 'precio máximo esperado 226.960 € (Madrid, habitual: ITP 5,4 % y tasación)');
     await t(`__t.click('#btnAtras')`);
     await esperar(`__t.activa() === 'vista-herramientas' && !__t.vis('#btnAtras')`, 3000, 'volver con la flecha');
 

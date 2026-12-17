@@ -35,13 +35,16 @@ Todo son módulos ES nativos (`<script type="module">`), sin dependencias extern
 - **Puros (sin DOM, testeados):**
   - `js/calculos.js` — motor: `calcularHipoteca`, `resolverTramos`, `calcularEscenarios`,
     `calcularBonificacion`, `simularAmortizacionAnticipada`, `deducirCosteProductos`,
-    `calcularTAE`, `numeroCuotas`, `tipoAplicado`; fechas y en curso: `sumarMeses`, `mesesEntre`,
-    `agruparPorAnosNaturales`, `situacionEnCurso`, `proximaRevision`.
+    `calcularTAE`, `numeroCuotas`, `tipoAplicado`, `normalizarAportaciones`, `valorActual`; fechas
+    y en curso: `sumarMeses`, `mesesEntre`, `agruparPorAnosNaturales`, `situacionEnCurso`,
+    `proximaRevision`, `inicioVariable`, `revisionesPasadas`.
   - `js/finanzas.js` — utilidades: `calcularAsequibilidad`, `compararCambioHipoteca`,
     `compararAmortizarInvertir`, `impuestoAhorro` (`ESCALA_AHORRO`).
   - `js/registro.js` — `validarConfig` (devuelve `{campo, msg}`), `construirResumen`,
-    `calcularRegistro` (recalcula una guardada), `impuestosDe`, `sanearRegistro` (importación).
-  - `js/impuestos.js` — tablas ITP/IVA/AJD por CCAA + gastos fijos + ahorro necesario.
+    `calcularRegistro` (recalcula una guardada), `impuestosDe`, `costeEnEurosDeHoy`,
+    `sanearRegistro` / `sanearComprador` (importación).
+  - `js/impuestos.js` — tablas ITP/AJD/IVA (IGIC, IPSI) por territorio con beneficios por
+    colectivo, `cuotaEscala`, gastos fijos (+ tasación) y ahorro necesario. Ver «Impuestos».
   - `js/formato.js` — `euro`, `euro0`, `euroCorto`, `pct`, `num`, `esc`, `mesLargo`, `duracion`…
   - `js/graficos.js` — gráficos **SVG inline** (strings) con datos de tooltip en `data-tip`.
   - `js/ui.js` — render de todas las vistas (strings HTML).
@@ -55,13 +58,17 @@ Todo son módulos ES nativos (`<script type="module">`), sin dependencias extern
   - `js/tema-inicial.js` — script clásico en `<head>`: aplica tema/acento desde `localStorage`
     antes de pintar.
 - `js/euribor.js` — Euríbor 12 meses del BCE (`data-api.ecb.europa.eu`, serie
-  `FM.M.U2.EUR.RT.MM.EURIBOR1YD_.HSTA`, **admite CORS**), valor manual, caché e histórico.
+  `FM.M.U2.EUR.RT.MM.EURIBOR1YD_.HSTA`, **admite CORS**), valor manual, caché, histórico y la
+  **serie completa desde 1999** (`fetchSerieEuribor`, caché `euribor_serie_v1`, se refresca si le
+  falta el mes anterior y tiene más de 6 h).
 - `js/db.js` — IndexedDB persistente: CRUD de hipotecas (`{nombre, banco, notas, config,
   datosVivienda, amort, creada}`), ajustes y exportar/importar JSON.
 - `sw.js` — service worker (ver «Actualizaciones»).
-- `tests/` — `run.mjs` + `harness.mjs` + `*.test.mjs` (motor, impuestos, finanzas, registro).
+- `tests/` — `run.mjs` + `harness.mjs` + `*.test.mjs` (motor, impuestos, finanzas, registro;
+  `motor3.test.mjs`: revisiones reales, aportaciones, euros de hoy).
 - `tests/e2e/` — `run.mjs` (escenarios: primera instalación, aviso de versión, formulario,
-  guardadas, comparador, utilidades, historial, informe…) + `cdp.mjs` (cliente DevTools mínimo).
+  guardadas y filtros, comparador, utilidades, historial, informe, Euríbor real, aportaciones,
+  impuestos…) + `cdp.mjs` (cliente DevTools mínimo).
 
 ## Modelo de cálculo (decisiones importantes)
 
@@ -75,20 +82,53 @@ Todo son módulos ES nativos (`<script type="module">`), sin dependencias extern
   parte en tramos anuales y el último valor se mantiene. Los escenarios desplazan la trayectoria.
 - **TAE**: TIR de los flujos reales, incluyendo comisión de apertura **y prima mensual de los
   gastos vinculados**. `deducirCosteProductos` hace el inverso contra la TAE limpia.
-- **Amortización anticipada**: modo `'cuota'` (mantiene plazo) o `'plazo'` (mantiene cuota). En
-  modo plazo se lleva el último mes vigente (`mesFin`): al cambiar de tramo la cuota se recalcula
-  sobre el plazo **ya acortado**.
+- **Revisiones reales** (en curso, variable/mixta, `cfg.revisiones`): una entrada por periodo de
+  revisión (`cfg.revisionMeses`) desde el inicio del variable: `{fecha, referencia, euribor, tin}`.
+  Con dato, el periodo usa `tin` (carta del banco) o `diferencial + euribor`; sin dato, la
+  trayectoria o el Euríbor constante (marcado `previsto`). La revisión k se aplica desde la cuota
+  `inicio + k·periodo` y su fecha es firma + (esa cuota − 1); la referencia es esa fecha menos
+  `cfg.desfaseEuribor` meses (1-3, por defecto 2). Los valores se guardan en la hipoteca (sirven
+  sin conexión); al abrirla se rellenan de nuevo desde la serie del BCE. Los escenarios solo
+  mueven el futuro.
+- **Amortización anticipada**: `amort` es una **lista** de aportaciones (las guardadas antiguas
+  tienen un objeto; `normalizarAportaciones` admite ambos). Cada una tiene su modo: `'cuota'`
+  (mantiene plazo) o `'plazo'` (mantiene cuota); en un mismo mes se acorta primero el plazo y luego
+  se baja la cuota. Se lleva el último mes vigente (`mesFin`): al cambiar de tramo la cuota se
+  recalcula sobre el plazo **ya acortado**. Con fecha de firma se introducen por fecha (`fecha`) y
+  se convierten a mes.
 - **Hipoteca en curso** (`cfg.fechaFirma` 'AAAA-MM'): la cuota k vence k meses después de la
   firma. `proximaRevision` usa el último Euríbor (`estado.euribor`) y `cfg.revisionMeses` (6/12).
-- **Impuestos**: ITP en segunda mano; IVA (IGIC en Canarias) **+ AJD** solo en obra nueva. El AJD
-  de la escritura de hipoteca lo paga el banco (desde nov-2018), no se suma. Decisión del usuario
-  (dic-2026): corregir el AJD y el IGIC de Canarias (7 %), pero **no tocar el resto de tablas**
-  sin pedírselo.
+- **Impuestos** (ver sección propia): ITP en segunda mano; IVA (IGIC en Canarias, IPSI en Ceuta y
+  Melilla) **+ AJD** solo en obra nueva. El AJD de la escritura de hipoteca lo paga el banco
+  (desde nov-2018), no se suma. La tasación sí (Ley 5/2019, art. 14.1.e).
 - **Utilidades**: modelan préstamos a tipo constante. Amortizar vs invertir compara a igualdad de
   dinero mensual (cuota original + aportación) e IRPF del ahorro al final sobre la ganancia.
 - **Comparador / Guardadas**: se recalculan siempre con `calcularRegistro` (no hay resumen
   guardado). Si hay TAE del banco, coste y TAE usan el mayor entre vinculados declarados y
-  estimados. Ganador = menor `importeFinal`.
+  estimados. Ganador = menor `importeFinal` o, con el criterio «en euros de hoy»
+  (`ajustes.criterioComparar`), menor valor actual a la firma con `ajustes.inflacion` (2 %).
+
+## Impuestos (tablas revisadas en diciembre de 2026)
+
+- Decisión del usuario (dic-2026): revisar el ITP/AJD de **todas** las comunidades con sus tipos
+  reducidos. Se verificó cada cifra con el texto consolidado (BOE, boletines autonómicos, normas
+  forales, ordenanzas del IPSI); cada territorio lleva su `fuente`. **Antes de cambiar una tabla,
+  pregúntale**.
+- ⏰ **Recordatorio pendiente (17-dic-2026):** el usuario decidió **mantener las tablas de
+  diciembre de 2026** hasta que él pida actualizarlas. Al retomar el proyecto (sobre todo desde
+  enero de 2027), **recuérdaselo** y ofrécele revisar las leyes de 2027 ya publicadas (Navarra y
+  Galicia aprobadas; Madrid, Aragón, Extremadura, Asturias, Castilla y León, Andalucía y Álava en
+  tramitación; ver `aviso2027` de cada comunidad). No las apliques sin su confirmación.
+- Modelo: `itp`/`ajd` = `{escala, unica?, correccionUmbral?, bonificacion?}` (progresiva por
+  porciones salvo `unica`: Asturias y Valencia en ITP, Madrid y Baleares en AJD). Beneficios
+  (`itpReducidos`, `ajdReducidos`, `iva.reducidos`): `colectivo` + `tipo` o `bonificacion`, y
+  condiciones comprobables (`edadMax` = última edad cumplida que da derecho, `discapacidadMin`,
+  `precioMax`, `rural`, `soloHabitual`) o `hastaBase`/`tipoExceso` (tipo reducido solo hasta un
+  importe). Se aplica el que da menor cuota; lo no comprobable va en `requisitos` y se muestra.
+- El comprador (`datosVivienda.comprador`): edad, familia numerosa, monoparental, grado de
+  discapacidad, vivienda protegida y zona rural. Un solo comprador (con varios, el reducido solo
+  cuenta para la parte de quien cumple: se avisa). País Vasco: ids 16 (Bizkaia), 20 (Álava) y
+  21 (Gipuzkoa); los ids no se reutilizan (las guardadas los referencian).
 - Invariantes (tests): Σ amortizaciones = capital; pendiente final = 0; Σ cuotas = importe total.
 
 ## Actualizaciones (patrón de ../Inversion)

@@ -30,7 +30,7 @@ export function ponerValor(id, val) {
 export function marcarError(id) {
   const el = document.getElementById(id);
   if (!el) return;
-  const campo = el.closest('.campo') || el;
+  const campo = el.closest('.campo, .rev-fila') || el;
   campo.classList.add('con-error');
   el.focus({ preventScroll: true });
   el.scrollIntoView({ behavior: 'smooth', block: 'center' });

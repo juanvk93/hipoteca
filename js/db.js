@@ -17,6 +17,8 @@ export const AJUSTES_DEFAULT = {
   usarEuriborManual: false,
   euriborManual: null,
   ordenGuardadas: 'reciente', // 'reciente' | 'coste' | 'cuota' | 'tae' | 'nombre'
+  inflacion: 2, // % anual para comparar «en euros de hoy»
+  criterioComparar: 'total', // 'total' (coste total) | 'hoy' (en euros de hoy)
   // Valores con los que se prerrellena el formulario al iniciar o pulsar «Nuevo».
   defaults: {
     capital: null,

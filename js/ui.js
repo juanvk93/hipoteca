@@ -7,10 +7,11 @@ import {
   graficoAhorroAcumulado, graficoAmortizarInvertir,
 } from './graficos.js';
 import {
-  euro, euro0, euroSigno, pct, num, num1, esc, nombreTipo, mesLargo, mesMedio, duracion,
+  euro, euro0, euroSigno, pct, num, num1, esc, nombreTipo, mesLargo, mesMedio, mesCorto, duracion,
 } from './formato.js';
-import { sumarMeses } from './calculos.js';
+import { sumarMeses, normalizarAportaciones } from './calculos.js';
 import { ESCALA_AHORRO } from './finanzas.js';
+import { TABLAS_REVISADAS } from './impuestos.js';
 
 // Reexporta los formateadores para quien los importaba de ui.js.
 export { euro, euro0, pct, num, esc, nombreTipo } from './formato.js';
@@ -35,6 +36,7 @@ export const ICONOS = {
   lapiz: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>', 16),
   descarga: svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/>', 16),
   pregunta: svg('<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5v.01"/>'),
+  check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 16),
   porcentaje: svg('<path d="M19 5L5 19"/><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="17" r="2.5"/>'),
 };
 
@@ -97,6 +99,18 @@ export function etiquetaTramo(tipo, t) {
   if (t.nombre === 'inicial') {
     return { tit: `Primeros ${t.meses} meses`, det: `tipo de entrada · TIN ${pct(t.tinAnual)}` };
   }
+  // Revisiones reales ya producidas (hipoteca en curso con Euríbor real).
+  if (t.revision) {
+    const tit = t.fechaRevision ? `Revisión ${mesMedio(t.fechaRevision)}` : `Revisión ${t.revision}`;
+    const det = t.tinManual
+      ? `TIN de tu carta ${pct(t.tinAnual)}`
+      : `Euríbor ${pct(t.euribor, 3)} · TIN ${pct(t.tinAnual)}`;
+    return { tit, det };
+  }
+  // Lo que queda tras las revisiones reales es una previsión.
+  if (t.previsto && !t.anoVariable) {
+    return { tit: 'Próximas revisiones', det: `Euríbor ${pct(t.euribor, 3)} (previsto) · TIN ${pct(t.tinAnual)}` };
+  }
   // Tramos anuales del Euríbor año a año (salvo una trayectoria de un solo valor).
   if (t.anoVariable && !(t.anoVariable === 1 && t.meses > 12)) {
     const tit = t.meses > 12 ? `Desde el año ${t.anoVariable}` : `Año ${t.anoVariable} variable`;
@@ -158,11 +172,12 @@ export function renderResultados(d, opts = {}) {
     ${kv('Capital + intereses', euro(res.importeTotal))}
     ${res.comisionApertura > 0 ? kv('Comisión de apertura', euro(res.comisionApertura)) : ''}
     ${res.gastosVinculados > 0 ? kv(`Gastos vinculados <small>(${num(res.anosTotal)} años)</small>`, euro(res.gastosVinculados)) : ''}
-    ${kv('Coste total a reembolsar', euro(res.importeFinal), 'total')}`));
+    ${kv('Coste total a reembolsar', euro(res.importeFinal), 'total')}
+    ${d.enEurosDeHoy ? kv(`En euros de hoy <small>(inflación ${pct(d.enEurosDeHoy.inflacion, 1)})</small>`, euro(d.enEurosDeHoy.valor)) : ''}`));
 
   if (costeProductos) partes.push(renderCosteProductos(costeProductos));
   if (bonificacion) partes.push(renderBonificacion(bonificacion));
-  if (amortizacion) partes.push(renderAmortizacionAnticipada(amortizacion));
+  if (amortizacion) partes.push(renderAmortizacionAnticipada(amortizacion, fechaFirma));
   if (escenarios && escenarios.length) partes.push(renderEscenarios(escenarios, res.tipo, cfg));
   if (imp) partes.push(renderImpuestos(imp, res));
 
@@ -254,10 +269,14 @@ function renderEnCurso({ situacion: s, revision }, res, fechaFirma) {
       cuerpo += `
         <div class="aviso-revision ${sube ? 'sube' : baja ? 'baja' : ''}">
           <div class="ar-tit">${revision.esInicioVariable ? 'Empieza el tramo variable' : 'Próxima revisión'} · ${mesLargo(sumarMeses(fechaFirma, revision.mes))}</div>
-          <div class="ar-txt">Con el último Euríbor publicado (${pct(revision.euriborNuevo, 3)}), tu cuota pasaría de
+          <div class="ar-txt">${revision.referencia
+            ? `Con el Euríbor de ${mesLargo(revision.referencia)} (${pct(revision.euriborNuevo, 3)}), que ya está publicado, tu cuota pasará de`
+            : `Con el último Euríbor publicado (${pct(revision.euriborNuevo, 3)}), tu cuota pasaría de`}
             <strong>${euro(revision.cuotaActual)}</strong> a <strong>${euro(revision.cuotaNueva)}</strong>
             ${Math.abs(revision.diferencia) >= 0.5 ? `(${euroSigno(revision.diferencia)}/mes)` : '(sin cambios)'}.</div>
-          <div class="ar-nota">Estimación: el banco aplica el Euríbor de referencia que fije tu escritura (normalmente el publicado uno o dos meses antes).</div>
+          <div class="ar-nota">${revision.referencia
+            ? 'Estimación con el mes de referencia que has indicado; confírmalo con la carta del banco.'
+            : 'Estimación: el banco aplica el Euríbor de referencia que fije tu escritura (normalmente el publicado uno o dos meses antes).'}</div>
         </div>`;
     }
   }
@@ -331,9 +350,21 @@ function renderBonificacion(b) {
     </div>`, { sub: 'Coste total contratando los productos vinculados frente a no contratarlos.' });
 }
 
-function renderAmortizacionAnticipada(a) {
-  const modoTxt = a.modo === 'plazo' ? 'reducir plazo' : 'reducir cuota';
-  return tarjeta(`Amortización anticipada · ${modoTxt}`, `
+/** Texto de una aportación extra («10.000 € en may 2025 · reduce plazo»). */
+export function describirAportacion(a, fechaFirma) {
+  const cuando = (m) => (fechaFirma ? mesMedio(a.fecha || sumarMeses(fechaFirma, m)) : `el mes ${m}`);
+  const que = a.periodicidad === 'unica'
+    ? `${euro0(a.importe)} en ${cuando(a.mes)}`
+    : `${euro0(a.importe)} ${a.periodicidad === 'mensual' ? 'al mes' : 'al año'} desde ${cuando(a.desde)}`;
+  return `${que} · reduce ${a.modo}${a.comisionPct ? ` · comisión ${pct(a.comisionPct)}` : ''}`;
+}
+
+function renderAmortizacionAnticipada(a, fechaFirma) {
+  const modoTxt = a.modo === 'mixto' ? 'plazo y cuota' : (a.modo === 'plazo' ? 'reducir plazo' : 'reducir cuota');
+  const lista = a.aportaciones.length > 1
+    ? `<ul class="lista-aport">${a.aportaciones.map((x) => `<li>${describirAportacion(x, fechaFirma)}</li>`).join('')}</ul>`
+    : '';
+  return tarjeta(`Amortización anticipada · ${modoTxt}`, `${lista}
     <div class="metricas metricas-planas">
       ${metrica('Ahorro en intereses', euro0(a.ahorroIntereses), '', 'pos')}
       ${a.mesesAhorrados > 0
@@ -346,22 +377,40 @@ function renderAmortizacionAnticipada(a) {
     ${kv('Ahorro neto <small>(intereses + vinculados − comisiones)</small>', euro(a.ahorroNeto), 'total')}`);
 }
 
+/** Tipo con los decimales justos («5,4 %», «7,75 %»). */
+const pctTipo = (v) => `${Number((v || 0).toFixed(3)).toLocaleString('es-ES', { maximumFractionDigits: 3 })} %`;
+
+/** Detalle del tipo reducido aplicado (y qué se pagaría sin él). */
+function lineaBeneficio(b) {
+  if (!b) return '';
+  return `
+    <div class="imp-benef">
+      <span class="imp-benef-tit">${ICONOS.check}${esc(b.etiqueta)}</span>
+      ${b.requisitos ? `<small>Requisitos que no comprueba la app: ${esc(b.requisitos)}</small>` : ''}
+      <small>Sin la reducción: ${pctTipo(b.pctGeneral)} → ${euro(b.valorGeneral)}</small>
+    </div>`;
+}
+
 function renderImpuestos(imp, res) {
   const lineaImpuesto = imp.obraNueva
-    ? kv(`${imp.ccaa === 'Canarias' ? 'IGIC' : 'IVA'} <small>(${pct(imp.ivaPct, 1)})</small>`, euro(imp.valorIVA))
-    : kv(`ITP <small>(${pct(imp.itpPct, 1)})</small>`, euro(imp.valorITP));
+    ? kv(`${esc(imp.ivaNombre)} <small>(${pctTipo(imp.ivaPct)})</small>`, euro(imp.valorIVA)) + lineaBeneficio(imp.ivaBeneficio)
+    : kv(`ITP <small>(${pctTipo(imp.itpPct)})</small>`, euro(imp.valorITP)) + lineaBeneficio(imp.itpBeneficio);
   const costeTotalReal = imp.valorInmueble + imp.impuestosTotales + res.totalIntereses + res.comisionApertura + res.gastosVinculados;
   return tarjeta(`Impuestos y gastos de compra · ${esc(imp.ccaa)}`, `
     ${lineaImpuesto}
-    ${imp.obraNueva ? kv(`AJD <small>(${pct(imp.ajdPct)})</small>`, euro(imp.valorAJD)) : ''}
-    ${kv('Notaría, registro y gestoría', euro(imp.gastosFijos))}
+    ${imp.obraNueva ? kv(`AJD <small>(${pctTipo(imp.ajdPct)})</small>`, euro(imp.valorAJD)) + lineaBeneficio(imp.ajdBeneficio) : ''}
+    ${kv('Notaría, registro y gestoría', euro(imp.valorNotaria + imp.valorRegistro + imp.valorGestoria))}
+    ${imp.valorTasacion > 0 ? kv('Tasación', euro(imp.valorTasacion)) : ''}
     ${kv(`Total impuestos y gastos <small>(${pct(imp.porcentaje, 1)})</small>`, euro(imp.impuestosTotales), 'total')}
     <div class="separador"></div>
     ${kv('Entrada <small>(precio − hipoteca)</small>', euro(imp.entrada))}
     ${kv('Ahorro necesario <small>(entrada + gastos + comisión)</small>', `<span class="txt-aviso">${euro(imp.ahorroNecesario)}</span>`)}
     ${kv('Coste total real <small>(vivienda + gastos + intereses)</small>', euro(costeTotalReal), 'total')}
-    ${imp.obraNueva ? '' : '<p class="nota">Segunda mano: la compraventa tributa por ITP y no paga AJD. El AJD de la escritura de hipoteca lo paga el banco.</p>'}`,
-  { sub: 'Estimación con los tipos generales de cada comunidad; puede variar por bonificaciones (edad, familia numerosa, precio…).' });
+    ${imp.notas.map((n) => `<p class="nota">${esc(n)}</p>`).join('')}
+    ${imp.obraNueva ? '' : '<p class="nota">Segunda mano: la compraventa tributa por ITP y no paga AJD. El AJD de la escritura de hipoteca lo paga el banco.</p>'}
+    ${imp.aviso2027 ? `<p class="nota nota-aviso"><strong>Cambios para 2027:</strong> ${esc(imp.aviso2027)}</p>` : ''}
+    <p class="nota-fuente">Tablas revisadas en ${esc(TABLAS_REVISADAS)}${imp.fuente ? ` · <a href="${esc(imp.fuente)}" target="_blank" rel="noopener">norma de ${esc(imp.ccaa)}</a>` : ''}. La base del impuesto puede ser el valor de referencia del Catastro si es mayor que el precio.</p>`,
+  { sub: 'Estimación con las tablas de tu comunidad. Indica tu situación en «Compra de vivienda» para aplicar los tipos reducidos.' });
 }
 
 function renderCuadro(filas, anual, et, conExtra, situacion) {
@@ -652,8 +701,28 @@ export function parametrosLegibles(cfg, datosVivienda, amort, ccaaNombre) {
   if (cfg.comisionAperturaPct) p.push(['Comisión de apertura', pct(cfg.comisionAperturaPct)]);
   if (cfg.gastosVinculadosAnuales) p.push(['Gastos vinculados', `${euro0(cfg.gastosVinculadosAnuales)}/año`]);
   if (cfg.fechaFirma) p.push(['Fecha de firma', mesLargo(cfg.fechaFirma)]);
-  if (datosVivienda) p.push(['Vivienda', `${euro0(datosVivienda.valorInmueble)} · ${esc(ccaaNombre)} · ${datosVivienda.obraNueva ? 'obra nueva' : 'segunda mano'}${datosVivienda.viviendaHabitual ? ', habitual' : ''}`]);
-  if (amort) p.push(['Amortización anticipada', `${euro0(amort.importe)} ${amort.periodicidad === 'unica' ? `en el mes ${amort.mes}` : `${amort.periodicidad === 'mensual' ? 'al mes' : 'al año'} desde el mes ${amort.desde}`} · reducir ${amort.modo}`]);
+  if (datosVivienda) {
+    p.push(['Vivienda', `${euro0(datosVivienda.valorInmueble)} · ${esc(ccaaNombre)} · ${datosVivienda.obraNueva ? 'obra nueva' : 'segunda mano'}${datosVivienda.viviendaHabitual ? ', habitual' : ''}`]);
+    const c = datosVivienda.comprador;
+    if (c) {
+      const sit = [
+        c.edad ? `${c.edad} años` : '',
+        c.familiaNumerosa ? 'familia numerosa' : '',
+        c.monoparental ? 'familia monoparental' : '',
+        c.discapacidad ? `discapacidad ≥ ${c.discapacidad} %` : '',
+        c.viviendaProtegida ? 'vivienda protegida' : '',
+        c.rural ? 'zona rural' : '',
+      ].filter(Boolean).join(', ');
+      if (sit) p.push(['Situación del comprador', sit]);
+    }
+    if (Number.isFinite(datosVivienda.tasacion)) p.push(['Tasación', euro0(datosVivienda.tasacion)]);
+  }
+  const aportaciones = normalizarAportaciones(amort);
+  if (aportaciones.length) p.push(['Amortización anticipada', aportaciones.map((a) => describirAportacion(a, cfg.fechaFirma)).join('<br>')]);
+  if (Array.isArray(cfg.revisiones) && cfg.revisiones.length) {
+    const manuales = cfg.revisiones.filter((r) => r && Number.isFinite(r.tin)).length;
+    p.push(['Revisiones pasadas', `${cfg.revisiones.length} con Euríbor real (BCE, ${cfg.desfaseEuribor || 2} ${(cfg.desfaseEuribor || 2) === 1 ? 'mes' : 'meses'} antes)${manuales ? ` · ${manuales} con TIN de la carta` : ''}`]);
+  }
   return p;
 }
 

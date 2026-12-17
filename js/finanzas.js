@@ -85,7 +85,13 @@ export function calcularAsequibilidad(o) {
   const meses = Math.max(1, Math.round((o.anos || 0) * 12));
   const ahorros = Math.max(0, o.ahorros || 0);
   const ltv = Math.max(0, Math.min(100, o.financiacionPct ?? 80)) / 100;
-  const optsImp = { ccaaId: o.ccaaId, obraNueva: !!o.obraNueva, viviendaHabitual: o.viviendaHabitual !== false };
+  const optsImp = {
+    ccaaId: o.ccaaId,
+    obraNueva: !!o.obraNueva,
+    viviendaHabitual: o.viviendaHabitual !== false,
+    // La edad permite aplicar los tipos reducidos para jóvenes de cada comunidad.
+    comprador: Number.isFinite(o.edad) ? { edad: o.edad } : null,
+  };
 
   const cuotaMax = Math.max(0, (ingresos * ratioMax) / 100 - otrasDeudas);
   const capitalMaxIngresos = capitalParaCuota(cuotaMax, tin, meses);

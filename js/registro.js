@@ -7,7 +7,7 @@
 //  las correcciones del motor se reflejan en Guardadas y en el Comparador.
 // ============================================================================
 
-import { calcularHipoteca, deducirCosteProductos, parsearMes } from './calculos.js';
+import { calcularHipoteca, deducirCosteProductos, parsearMes, normalizarAportaciones, valorActual } from './calculos.js';
 import { calcularImpuestos, CCAA, CCAA_MADRID } from './impuestos.js';
 
 export const TIPOS = ['fija', 'variable', 'mixta'];
@@ -65,6 +65,12 @@ export function validarConfig(cfg) {
   }
 
   if (cfg.fechaFirma != null && !parsearMes(cfg.fechaFirma)) return error('fechaFirma', 'Fecha de firma no válida.');
+
+  // TIN de las revisiones pasadas corregido a mano (carta del banco).
+  if (Array.isArray(cfg.revisiones)) {
+    const i = cfg.revisiones.findIndex((r) => r && r.tin != null && (!esNum(r.tin) || r.tin < 0 || r.tin > 30));
+    if (i >= 0) return { campo: 'revisiones', indice: i, msg: 'El TIN de una revisión debe estar entre 0 % y 30 %.' };
+  }
   if (cfg.taeActiva && (!esNum(cfg.taeObjetivo) || cfg.taeObjetivo <= 0)) return error('taeObjetivo', 'Indica la TAE que anuncia el banco.');
   if (cfg.bonifActiva && (!esNum(cfg.bonifIncremento) || cfg.bonifIncremento < 0)) return error('bonifIncremento', 'Indica cuánto sube el tipo sin bonificar.');
   return null;
@@ -108,6 +114,19 @@ export function construirResumen(res, imp, costeProductos) {
   };
 }
 
+/**
+ * Coste de una hipoteca «en euros de hoy»: valor actual, a la fecha de firma,
+ * de todo lo que se paga (comisión de apertura al firmar y cada cuota con su
+ * parte de productos vinculados), descontado a una inflación anual constante.
+ * @param {{res:object, resumen:object}} c  Resultado de calcularRegistro (o equivalente).
+ * @param {number} inflacion  % anual.
+ */
+export function costeEnEurosDeHoy(c, inflacion) {
+  const filas = c.res.filasAmortizacion;
+  const vincMes = filas.length ? (c.resumen.gastosVinculados || 0) / filas.length : 0;
+  return valorActual(filas.map((f) => f.cuota + vincMes), inflacion, c.res.comisionApertura || 0);
+}
+
 /** Impuestos de compra de un registro (o null si no tiene datos de vivienda). */
 export function impuestosDe(cfg, datosVivienda, comisionApertura) {
   if (!datosVivienda || !(datosVivienda.valorInmueble > 0)) return null;
@@ -118,6 +137,8 @@ export function impuestosDe(cfg, datosVivienda, comisionApertura) {
     ccaaId: datosVivienda.ccaaId,
     obraNueva: datosVivienda.obraNueva,
     viviendaHabitual: datosVivienda.viviendaHabitual,
+    tasacion: datosVivienda.tasacion,
+    comprador: datosVivienda.comprador,
   });
 }
 
@@ -138,9 +159,10 @@ const CAMPOS_NUM = [
   'capital', 'comisionAperturaPct', 'gastosVinculadosAnuales', 'tinFija', 'anosFija',
   'diferencialVariable', 'euribor', 'anosVariable', 'tinMixtaFija', 'anosMixtaFija',
   'diferencialMixtaVariable', 'anosMixtaVariable', 'promoMeses', 'promoTin',
-  'bonifIncremento', 'taeObjetivo', 'revisionMeses',
+  'bonifIncremento', 'taeObjetivo', 'revisionMeses', 'desfaseEuribor',
 ];
-const CAMPOS_BOOL = ['promoActiva', 'bonifActiva', 'taeActiva'];
+const CAMPOS_BOOL = ['promoActiva', 'bonifActiva', 'taeActiva', 'euriborReal'];
+const numONull = (v) => (esNum(v) ? v : null);
 const texto = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
 
 /**
@@ -159,6 +181,14 @@ export function sanearRegistro(h) {
     config.euriborAnual = c.euriborAnual.filter(esNum).slice(0, PLAZO_MAX_ANOS);
   }
   if (parsearMes(c.fechaFirma)) config.fechaFirma = c.fechaFirma;
+  if (Array.isArray(c.revisiones) && c.revisiones.length) {
+    config.revisiones = c.revisiones.slice(0, PLAZO_MAX_ANOS * 2).map((r) => ({
+      fecha: parsearMes(r?.fecha) ? r.fecha : null,
+      referencia: parsearMes(r?.referencia) ? r.referencia : null,
+      euribor: numONull(r?.euribor),
+      tin: numONull(r?.tin),
+    }));
+  }
   if (validarConfig(config)) return null;
 
   let datosVivienda = null;
@@ -166,20 +196,14 @@ export function sanearRegistro(h) {
   if (v && esNum(v.valorInmueble) && v.valorInmueble > 0) {
     const ccaaId = CCAA.some((x) => x.id === v.ccaaId) ? v.ccaaId : CCAA_MADRID;
     datosVivienda = { valorInmueble: v.valorInmueble, ccaaId, obraNueva: v.obraNueva === true, viviendaHabitual: v.viviendaHabitual === true };
+    if (esNum(v.tasacion) && v.tasacion >= 0) datosVivienda.tasacion = v.tasacion;
+    const comprador = sanearComprador(v.comprador);
+    if (comprador) datosVivienda.comprador = comprador;
   }
 
-  let amort = null;
-  const a = h.amort;
-  if (a && esNum(a.importe) && a.importe > 0) {
-    amort = {
-      importe: a.importe,
-      periodicidad: ['unica', 'mensual', 'anual'].includes(a.periodicidad) ? a.periodicidad : 'unica',
-      modo: a.modo === 'cuota' ? 'cuota' : 'plazo',
-      comisionPct: esNum(a.comisionPct) ? a.comisionPct : 0,
-    };
-    if (esNum(a.mes)) amort.mes = a.mes;
-    if (esNum(a.desde)) amort.desde = a.desde;
-  }
+  // Aportaciones extra: lista (o el objeto único de versiones anteriores).
+  const aportaciones = normalizarAportaciones(h.amort).slice(0, 50);
+  const amort = aportaciones.length ? aportaciones : null;
 
   return {
     nombre: texto(h.nombre, 80).trim() || 'Hipoteca importada',
@@ -190,4 +214,17 @@ export function sanearRegistro(h) {
     amort,
     creada: esNum(h.creada) ? h.creada : Date.now(),
   };
+}
+
+/** Circunstancias del comprador (tipos reducidos) saneadas, o null. */
+export function sanearComprador(c) {
+  if (!c || typeof c !== 'object') return null;
+  const out = {};
+  if (esNum(c.edad) && c.edad > 0 && c.edad < 120) out.edad = Math.round(c.edad);
+  if (c.familiaNumerosa === true) out.familiaNumerosa = true;
+  if (c.monoparental === true) out.monoparental = true;
+  if (esNum(c.discapacidad) && c.discapacidad > 0) out.discapacidad = Math.min(100, c.discapacidad);
+  if (c.viviendaProtegida === true) out.viviendaProtegida = true;
+  if (c.rural === true) out.rural = true;
+  return Object.keys(out).length ? out : null;
 }
